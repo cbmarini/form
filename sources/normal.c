@@ -251,7 +251,6 @@ int Normalize(PHEAD WORD *term)
 	WORD withpadic = 0;
 	WORD *firstpadic = 0;
 	WORD *padicaccum = 0;
-	int padicret;
 #endif
 	LONG oldcpointer = 0, x;
 	n_coef = TermMalloc("NormCoef");
@@ -2471,14 +2470,10 @@ redoshort:
 						firstpadic = t;
 					}
 					else if ( withpadic == 1 ) {
-						padicret = MulPadics(BHEAD padicaccum,firstpadic,t);
-						if ( padicret < 0 ) goto FromNorm;
-						if ( padicret > 0 ) goto NormZero;
+						if ( MulPadic(BHEAD padicaccum,firstpadic,t) ) goto NormZero;
 					}
 					else {
-						padicret = MulPadics(BHEAD padicaccum,padicaccum,t);
-						if ( padicret < 0 ) goto FromNorm;
-						if ( padicret > 0 ) goto NormZero;
+						if ( MulPadic(BHEAD padicaccum,padicaccum,t) ) goto NormZero;
 					}
 					withpadic++;
 				}
@@ -2854,24 +2849,20 @@ TryAgain:;
 					}
 #endif
 #ifdef WITHFLINT
-					else if ( *t == PADICFUN && TestPadic(t) ) {
+					else if ( AC.activePadic && *t == PADICFUN && TestPadic(t) ) {
 						k = t[1];
 						pden[i][1] -= k;
 						pden[i][FUNHEAD] -= k;
 						pden[i][FUNHEAD+ARGHEAD] -= k;
-						if ( withpadic == 0 ) {
-							padicret = InvPadic(BHEAD padicaccum,t);
-							if ( padicret < 0 ) goto FromNorm;
-							if ( padicret > 0 ) goto NormZero;
-							withpadic = 2;
-						}
-						else {
-							padicret = DivPadics(BHEAD padicaccum,
-								(withpadic == 1) ? firstpadic : padicaccum,t);
-							if ( padicret < 0 ) goto FromNorm;
-							if ( padicret > 0 ) goto NormZero;
-							withpadic++;
-						}
+						/* Divide the rational coefficient times the accumulated p-adic
+						   numerator by this factor in one operation. Separate capped
+						   multiplication or inversion could lose exact cancellation
+						   or needed digits. Later denominator factors follow below. */
+						if ( DivPadicWithRat(BHEAD padicaccum,
+							withpadic ? (withpadic == 1 ? firstpadic : padicaccum) : 0,
+							t,(UWORD *)n_coef,ncoef) ) goto NormZero;
+						n_coef[0] = n_coef[1] = 1; ncoef = 3;
+						withpadic = withpadic ? withpadic+1 : 2;
 						tt = to = t;
 						while ( r < m ) *to++ = *r++;
 						*to++ = 1; *to++ = 1; *to++ = 3;
@@ -4212,18 +4203,15 @@ NoRep:
 	*/
 			if ( ncoef == 3 && n_coef[0] == 1 && n_coef[1] == 1 ) {
 				if ( withpadic == 1 ) {
-					padicret = NormalizePadicUnit(BHEAD padicaccum,padicfunction);
-					if ( padicret == 1 ) goto NormZero;
-					if ( padicret > 1 ) padicfunction = padicaccum;
+					if ( ReducePadic(BHEAD padicaccum,padicfunction) ) goto NormZero;
+					padicfunction = padicaccum;
 				}
 				AT.PadicPos = m-termout;
 				i = padicfunction[1];
 				NCOPY(m,padicfunction,i)
 			}
 			else {
-				padicret = MulRatToPadic(BHEAD m,padicfunction,(UWORD *)n_coef,ncoef);
-				if ( padicret < 0 ) goto FromNorm;
-				if ( padicret > 0 ) goto NormZero;
+				if ( MulRatToPadic(BHEAD m,padicfunction,(UWORD *)n_coef,ncoef) ) goto NormZero;
 				AT.PadicPos = m-termout;
 				m += m[1];
 			}

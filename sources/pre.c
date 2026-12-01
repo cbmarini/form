@@ -94,6 +94,9 @@ static KEYWORD precommands[] = {
 	,{"namespace"    , DoNamespace    , 0, 0}
 	,{"opendictionary", DoPreOpenDictionary,0,0}
 	,{"optimize"     , DoOptimize     , 0, 0}
+#ifdef WITHFLINT
+	,{"padicmode"    , DoPadicMode    , 0, 0}
+#endif
 	,{"pipe"         , DoPipe         , 0, 0}
 	,{"preout"       , DoPreOut       , 0, 0}
 	,{"prependpath"  , DoPrePrependPath,0, 0}
@@ -7901,6 +7904,28 @@ int DoEndFloat(UBYTE *s)
 /*
  		#] DoEndFloat : 
  		#[ DoStartPadic :
+
+	Parses the prime, suffixed precision caps and optional retention mode for
+	#StartPadic. The syntax is:
+
+		#StartPadic prime, Xa, Yr, mode
+
+	where:
+	- prime is the prime used for p-adic arithmetic,
+	- X is the absolute precision cap, which may be zero or negative,
+	- Y is the relative precision cap in unit digits, with Y >= 0,
+	- mode is retain or discard. Retain keeps finite coefficients whose known
+	  digits vanish, preserving their precision bounds; discard removes them.
+
+	At least one precision cap is required; the caps may appear in either order.
+	An omitted cap is disabled, and an omitted mode defaults to retain. Each
+	successful startup selects fresh settings without inheriting earlier ones.
+	Invalid requests leave the previous context intact, and nonexecuting
+	preprocessor branches ignore the instruction.
+
+	Return value:
+	- 0 on success or when the instruction is skipped,
+	- 1 on invalid parameters or an incompatible arithmetic configuration.
 */
 #ifdef WITHFLINT
 
@@ -7908,7 +7933,8 @@ int DoStartPadic(UBYTE *s)
 {
 	GETIDENTITY
 	int error = 0;
-	LONG N = 0;
+	LONG absolute = 0, relative = 0;
+	int hasA = 0, hasR = 0, discard = 0, hasmode = 0, status;
 	UBYTE *ss, *p, *pstop, c;
 
 	if ( AP.PreSwitchModes[AP.PreSwitchLevel] != EXECUTINGPRESWITCH ) return(0);
@@ -7929,47 +7955,116 @@ int DoStartPadic(UBYTE *s)
 	}
 #endif
 
-	while ( *s == ',' || *s == ' ' || *s == '\t' ) s++;
-	ss = s;
+	while ( *s == ' ' || *s == '\t' ) s++;
+	ss = p = s;
 	// The first parameter is the prime number
-	if ( FG.cTable[*s] == 1 ) {
-		p = s;
-		while ( FG.cTable[*s] == 1 ) s++;
-		pstop = s;
-
+	// Keep the prime as text so multiword values reach the backend intact.
+	if ( FG.cTable[*s] != 1 ) goto IllPar;
+	while ( FG.cTable[*s] == 1 ) s++;
+	pstop = s;
+	if ( *s && *s != ',' && *s != ' ' && *s != '\t' ) goto IllPar;
+	// Next, parse the absolute and/or relative caps and the retain/discard mode.
+	while ( *s ) {
+		UBYTE *token;
+		ULONG value = 0, limit;
+		int negative = 0;
 		while ( *s == ',' || *s == ' ' || *s == '\t' ) s++;
-		// The second parameter is the p-adic precision.
-		// It is signed: absolute precisions below O(p^0) is fine.
-		if ( *s == '+' || *s == '-' || FG.cTable[*s] == 1 ) {
-			UBYTE *digits = s;
-			while ( *digits == '+' || *digits == '-' ) digits++;
-			if ( FG.cTable[*digits] != 1 ) goto IllPar;
-			ParseSignedNumber(N,s)
+		if ( !*s ) break;
+		token = s;
+		if ( FG.cTable[*s] == 1 || *s == '+' || *s == '-' ) {
+			if ( *s == '+' || *s == '-' ) { negative = *s == '-'; s++; }
+			if ( FG.cTable[*s] != 1 ) goto IllPar;
+			limit = (ULONG)LONG_MAX_VALUE+(negative != 0);
+			// We parse the precision(s) and check that they fit
+			while ( FG.cTable[*s] == 1 ) {
+				if ( value > (limit-(ULONG)(*s-'0'))/10 ) goto Range;
+				value = 10*value+(ULONG)(*s++-'0');
+			}
+			// Absolute precision, which may be signed:
+			// absolute precision below O(p^0) is fine. 
+			if ( *s == 'a' || *s == 'A' ) {
+				if ( hasA ) goto IllPar;
+				hasA = 1; absolute = ULongToLong(negative ? -value : value);
+			}
+			// Relative precision, this cannot be signed. 
+			else if ( *s == 'r' || *s == 'R' ) {
+				if ( hasR || negative ) goto IllPar;
+				hasR = 1; relative = (LONG)value;
+			}
+			else goto IllPar;
+			s++;
+			if ( *s && *s != ',' && *s != ' ' && *s != '\t' ) goto IllPar;
 		}
-		else goto IllPar;
-		while ( *s == ' ' || *s == '\t' ) s++;
-		if ( *s != 0 ) goto IllPar;
+		else {
+			while ( *s && *s != ',' && *s != ' ' && *s != '\t' ) s++;
+			c = *s; *s = 0;
+			status = StrICmp(token,(UBYTE *)"discard") == 0 ? 1
+				: (StrICmp(token,(UBYTE *)"retain") == 0 ? 0 : -1);
+			*s = c;
+			if ( status < 0 || (hasmode && status != discard) ) goto IllPar;
+			hasmode = 1; discard = status;
+		}
 	}
-	else {
-IllPar:
-		MesPrint("@Illegal parameter in %#StartPadic: %s ",ss);
-		error = 1;
-	};
-
+	// We need at least one precision
+	if ( !hasA && !hasR ) goto IllPar;
+	/* The backend validates the prime before replacing the active context. */
 	if ( error == 0 ) {
 		/* Split the existing input buffer so FLINT can parse just the prime. */
 		c = *pstop;
 		*pstop = 0;
-		if ( StartPadicSystem(p,N) ) error = 1;
+		if ( StartPadicSystem(p,hasA,absolute,hasR,relative,discard) ) error = 1;
 		else AO.PadicPrint = 1;
 		*pstop = c;
 	}
 	return(error);
+IllPar:
+	MesPrint("@Illegal parameter in %#StartPadic: %s ",ss);
+	return(1);
+Range:
+	MesPrint("@P-adic parameter out of range in %#StartPadic");
+	return(1);
+}
+
+/*
+ 		#] DoStartPadic :
+ 		#[ DoPadicMode :
+
+	Parses #PadicMode retain/discard and changes the active context's treatment
+	of vanishing finite residues. The prime, precision caps and arithmetic
+	scratch remain unchanged. An active context is required; nonexecuting
+	preprocessor branches ignore the instruction.
+
+	Return value:
+	- 0 on success or when the instruction is skipped,
+	- 1 on an invalid mode or when no p-adic context is active.
+*/
+int DoPadicMode(UBYTE *s)
+{
+	UBYTE *end, c;
+	int discard, status;
+	if ( AP.PreSwitchModes[AP.PreSwitchLevel] != EXECUTINGPRESWITCH ) return(0);
+	if ( AP.PreIfStack[AP.PreIfLevel] != EXECUTINGIF ) return(0);
+	/* Accept one mode keyword; changing caps requires a fresh startup. */
+	while ( *s == ' ' || *s == '\t' ) s++;
+	end = s; while ( *end ) end++;
+	while ( end > s && (end[-1] == ' ' || end[-1] == '\t') ) end--;
+	c = *end; *end = 0;
+	discard = StrICmp(s,(UBYTE *)"discard") == 0 ? 1
+		: (StrICmp(s,(UBYTE *)"retain") == 0 ? 0 : -1);
+	*end = c;
+	if ( discard < 0 ) {
+		MesPrint("@Illegal parameter in %#PadicMode: %s ",s);
+		return(1);
+	}
+	/* Preserve the prime, caps and per-thread arithmetic scratch. */
+	status = SetPadicMode(discard);
+	if ( status ) MesPrint("@No active p-adic context in %#PadicMode");
+	return(status);
 }
 
 #endif
 /*
- 		#] DoStartPadic :
+ 		#] DoPadicMode :
  		#[ DoEndPadic :
 */
 #ifdef WITHFLINT

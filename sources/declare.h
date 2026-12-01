@@ -1782,7 +1782,9 @@ int ConvertPadicLimbs32(int32_t *, LONG, const int32_t *, int, int);
 
 int DoStartPadic(UBYTE *);
 int DoEndPadic(UBYTE *);
-int StartPadicSystem(UBYTE *, LONG);
+int StartPadicSystem(UBYTE *, int, LONG, int, LONG, int);
+int DoPadicMode(UBYTE *);
+int SetPadicMode(int);
 void ClearPadicSystem(void);
 int CoToPadic(UBYTE *);
 int CoPadicToRat(UBYTE *);
@@ -1793,11 +1795,12 @@ int FromPadic(PHEAD WORD *,WORD,WORD);
 int PrintPadic(WORD *fun);
 int AddWithPadic(PHEAD WORD **,WORD **);
 int MergeWithPadic(PHEAD WORD **,WORD **);
-int MulPadics(PHEAD WORD *, WORD *, WORD *);
-int DivPadics(PHEAD WORD *, WORD *, WORD *);
+int MulPadic(PHEAD WORD *, WORD *, WORD *);
+int DivPadic(PHEAD WORD *, WORD *, WORD *);
+int DivPadicWithRat(PHEAD WORD *, WORD *, WORD *, UWORD *, WORD);
 int InvPadic(PHEAD WORD *, WORD *);
 int MulRatToPadic(PHEAD WORD *, WORD *, UWORD *, WORD);
-int NormalizePadicUnit(PHEAD WORD *, WORD *);
+int ReducePadic(PHEAD WORD *, WORD *);
 void CheckPadicPrime(WORD *);
 #endif
 

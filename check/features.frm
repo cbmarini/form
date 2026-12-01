@@ -2383,7 +2383,7 @@ Evaluate euler_;
 assert runtime_error?("Divergent Euler sum in CalculateEuler")
 *--#] mzv_error_5 :
 *--#[ padic_literal_units :
-#StartPadic 7,20
+#StartPadic 7,20a
 Off Statistics;
 Format PadicPrint off;
 Symbols x;
@@ -2407,7 +2407,7 @@ assert result("LARGE") =~ expr("padic_(7,0,30,18446744073709551629)")
 *--#] padic_literal_units :
 *--#[ padic_literal_normalization :
 * Signed units, prime factors and the precision cutoff.
-#StartPadic 7,20
+#StartPadic 7,20a
 Format PadicPrint off;
 Local SMALLNEGATIVE = padic_(7,0,3,-1);
 Local SMALLFACTOR = padic_(7,0,3,14);
@@ -2417,7 +2417,7 @@ Print;
 .end
 
 * Reduction boundaries for a prime close to a power of two.
-#StartPadic 2147483563,14
+#StartPadic 2147483563,14a
 Format 255;
 Format PadicPrint off;
 Local BOUNDBELOW = padic_(2147483563,0,14,2147483563^14-1);
@@ -2433,7 +2433,7 @@ Print;
 .end
 
 * Binary units use the same normalization rules.
-#StartPadic 2,100
+#StartPadic 2,100a
 Format 255;
 Format PadicPrint off;
 Local BINARYODD = padic_(2,0,100,2^99+1);
@@ -2445,7 +2445,7 @@ Print;
 .end
 
 * Literal precision must not change subsequent rational conversion.
-#StartPadic 7,20
+#StartPadic 7,20a
 Format 255;
 Format PadicPrint off;
 Local STATELITERAL = padic_(7,0,3,-1);
@@ -2459,12 +2459,12 @@ Print;
 assert succeeded?
 assert result("SMALLNEGATIVE") =~ expr("padic_(7,0,3,342)")
 assert result("SMALLFACTOR") =~ expr("padic_(7,1,3,2)")
-assert result("SMALLZERO") =~ expr("0")
+assert result("SMALLZERO") =~ expr("padic_(7,3,3,0)")
 assert result("SMALLLARGE") =~ expr("padic_(7,0,12,4294967295)")
 
 2.times do |pass|
   assert result("BOUNDBELOW", pass).gsub(/\\\s*/, "") =~ expr("padic_(2147483563,0,14,#{2147483563**14-1})")
-  assert result("BOUNDEQUAL", pass) =~ expr("0")
+  assert result("BOUNDEQUAL", pass) =~ expr("padic_(2147483563,14,14,0)")
   assert result("BOUNDABOVE", pass) =~ expr("padic_(2147483563,0,14,1)")
   assert result("BOUNDFACTOR", pass).gsub(/\\\s*/, "") =~ expr("padic_(2147483563,1,14,#{2**300+1})")
   assert result("BOUNDTAIL", pass).gsub(/\\\s*/, "") =~ expr("padic_(2147483563,-4,14,#{2147483563**18-1})")
@@ -2475,11 +2475,11 @@ end
 2.times do |pass|
   assert result("BINARYODD", pass) =~ expr("padic_(2,0,100,#{2**99+1})")
   assert result("BINARYEVEN", pass) =~ expr("padic_(2,1,100,#{2**90+1})")
-  assert result("BINARYZERO", pass) =~ expr("0")
+  assert result("BINARYZERO", pass) =~ expr("padic_(2,100,100,0)")
 end
 
 assert result("STATELITERAL") =~ expr("padic_(7,0,3,342)")
-assert result("STATERATIONAL") =~ expr("padic_(7,0,20,#{7**20-1})")
+assert result("STATERATIONAL") =~ expr("padic_(7,0,-1)")
 *--#] padic_literal_normalization :
 *--#[ padic_context_lifecycle :
 * Activate and renormalize existing literals.
@@ -2494,7 +2494,7 @@ Local ACTZERO = padic_(7,12,12,18446744073709551617);
 Local ACTSMALL = padic_(7,0,3,14);
 Local ACTWIDE = padic_(7,-3,30,7^33-1);
 .sort
-#StartPadic 7,20
+#StartPadic 7,20a
 Format PadicPrint off;
 Print;
 .sort
@@ -2502,13 +2502,13 @@ Print;
 FromPadic,f;
 id f(7,v?,12,?a) = padic_(7,v,2,?a);
 .sort
-#StartPadic 7,20
+#StartPadic 7,20a
 Format PadicPrint off;
 Print;
 .end
 
 * Replace an active context, including its multiword prime.
-#StartPadic 170141183460469231731687303715884105727,2
+#StartPadic 170141183460469231731687303715884105727,2a
 Format 255;
 Format PadicPrint off;
 Local RESTARTF = 31;
@@ -2517,7 +2517,7 @@ Print RESTARTF;
 .sort
 Drop RESTARTF;
 .sort
-#StartPadic 7,10
+#StartPadic 7,10a
 Format PadicPrint off;
 Local RESTARTG = 31;
 ToPadic;
@@ -2525,7 +2525,7 @@ Print RESTARTG;
 .sort
 Drop RESTARTG;
 .sort
-#StartPadic 170141183460469231731687303715884105727,2
+#StartPadic 170141183460469231731687303715884105727,2a
 Format PadicPrint off;
 Local RESTARTH = 32;
 ToPadic;
@@ -2537,21 +2537,21 @@ assert succeeded?
 assert result("ACTNEGATIVE", 0) =~ expr("padic_(7,0,12,9546319906)")
 assert result("ACTFACTOR", 0) =~ expr("padic_(7,1,12,340313809)")
 assert result("ACTBOUND", 0) =~ expr("padic_(7,0,12,1)")
-assert result("ACTZERO", 0) =~ expr("0")
+assert result("ACTZERO", 0) =~ expr("padic_(7,12,12,0)")
 assert result("ACTSMALL", 0) =~ expr("padic_(7,1,3,2)")
 assert result("ACTWIDE", 0) =~ expr("padic_(7,-3,30,#{7**33-1})")
 assert result("ACTNEGATIVE", 1) =~ expr("padic_(7,0,2,11)")
 assert result("ACTFACTOR", 1) =~ expr("padic_(7,1,2,3)")
 assert result("ACTBOUND", 1) =~ expr("padic_(7,0,2,1)")
 
-assert result("RESTARTF") =~ expr("padic_(170141183460469231731687303715884105727,0,2,31)")
-assert result("RESTARTG") =~ expr("padic_(7,0,10,31)")
-assert result("RESTARTH") =~ expr("padic_(170141183460469231731687303715884105727,0,2,32)")
+assert result("RESTARTF") =~ expr("padic_(170141183460469231731687303715884105727,0,31)")
+assert result("RESTARTG") =~ expr("padic_(7,0,31)")
+assert result("RESTARTH") =~ expr("padic_(170141183460469231731687303715884105727,0,32)")
 *--#] padic_context_lifecycle :
 *--#[ padic_coefficient_placement :
 #-
 Off Statistics;
-#StartPadic 7,10
+#StartPadic 7,10a
 Symbol a,x1,...,x4;
 Function A1,A2;
 CFunction f1,f2;
@@ -2574,13 +2574,13 @@ Print G;
 #pend_if wordsize == 2
 assert succeeded?
 assert result("F") =~ expr("A1*A2*cos_*cos_(pi_)*cos_(3*pi_)*mzv_*mzv_(2)*mzv_(2,1)*f1*f2*q*p1.p2*x1
-      *x2*padic_(7,0,10,31)")
-assert result("G") =~ expr("A1*A2*cos_*cos_(pi_)*cos_(3*pi_)*mzv_*mzv_(2)*mzv_(2,1)*padic_(7,0,10,31)*
+      *x2*padic_(7,0,31)")
+assert result("G") =~ expr("A1*A2*cos_*cos_(pi_)*cos_(3*pi_)*mzv_*mzv_(2)*mzv_(2,1)*padic_(7,0,31)*
       f1*f2*q*p1.p2*x1*x2")
 *--#] padic_coefficient_placement :
 *--#[ padic_printing :
 * Series printing of signed powers and arithmetic results.
-#StartPadic 7,10
+#StartPadic 7,10a
 Local SERIESF = 101/7;
 Local SERIESG = 7/13;
 ToPadic;
@@ -2592,7 +2592,7 @@ Print;
 .end
 
 * Malformed factors retain ordinary printing, including Print +s.
-#StartPadic 7,10
+#StartPadic 7,10a
 Off Statistics;
 Symbols x;
 CFunctions f;
@@ -2614,7 +2614,7 @@ Print +s ORDINARYF,ORDINARYNEGATIVE,ORDINARYSUM,ORDINARYPRODUCT;
 .end
 
 * Malformed prime, valuation, precision and unit arguments remain ordinary functions.
-#StartPadic 7,10
+#StartPadic 7,10a
 Symbols x;
 Local ARGSYMBOLIC = padic_(x,0,10,1);
 Local ARGFRACTION = padic_(7/2,0,10,1);
@@ -2632,10 +2632,10 @@ Print;
 #require flint?
 #pend_if wordsize == 2
 assert succeeded?
-assert result("SERIESF") =~ expr("(3*7^-1 + 2*7^1)")
-assert result("SERIESG") =~ expr("(6*7^1 + 4*7^2 + 2*7^3 + 5*7^4 + 3*7^5 + 1*7^7 + 2*7^8 + 4*7^9)")
-assert result("SERIESMUL") =~ expr("(4 + 4*7^1 + 5*7^2 + 3*7^3 + 1*7^5 + 2*7^6 + 4*7^7 + 1*7^8)")
-assert result("SERIESDIV") =~ expr("(4*7^-2 + 2*7^-1 + 3 + 6*7^1)")
+assert result("SERIESF") =~ expr("(101*7^(-1))")
+assert result("SERIESG") =~ expr("(6*7^1 + 4*7^2 + 2*7^3 + 5*7^4 + 3*7^5 + 1*7^7 + 2*7^8 + 4*7^9+O(7^10))")
+assert result("SERIESMUL") =~ expr("(4 + 4*7^1 + 5*7^2 + 3*7^3 + 1*7^5 + 2*7^6 + 4*7^7 + 1*7^8+O(7^9))")
+assert result("SERIESDIV") =~ expr("(4*7^-2 + 2*7^-1 + 3 + 6*7^1+O(7^7))")
 
 assert result("ORDINARYF", 0) =~ expr("padic_(0,10)")
 assert result("ORDINARYNEGATIVE", 0) =~ expr("-padic_(0,10)")
@@ -2648,7 +2648,7 @@ assert result("ORDINARYFRACTION") =~ expr("padic_(0,10,1/2)")
 assert result("ORDINARYEXTRA") =~ expr("padic_(0,10,1,2)")
 assert result("ORDINARYBARE") =~ expr("padic_")
 assert result("ORDINARYMULTIPLE") =~ expr("padic_(0,10)*padic_(0,10,x)")
-assert result("ORDINARYMIXED") =~ expr("(3+4*7^1)*padic_(0,10)")
+assert result("ORDINARYMIXED") =~ expr("(3+4*7^1+O(7^10))*padic_(0,10)")
 assert result("ORDINARYF", 1) =~ expr("+padic_(0,10)")
 assert result("ORDINARYNEGATIVE", 1) =~ expr("-padic_(0,10)")
 assert result("ORDINARYSUM", 1) =~ expr("+1+padic_(0,10)")
@@ -2669,7 +2669,7 @@ assert result("ARGLEGACY") =~ expr("padic_(0,10,31)")
 *--#[ padic_to_rational :
 * Reconstruct coefficients with positive and negative valuations.
 Symbol x,j;
-#StartPadic 7,5
+#StartPadic 7,5a
 Local SERIESF = 101/13*sum_(j,-5,5,x^j*7^j);
 ToPadic;
 .sort
@@ -2679,7 +2679,7 @@ Print;
 .end
 
 * Reconstruct with negative absolute precision.
-#StartPadic 7,-1
+#StartPadic 7,-1a
 Format PadicPrint off;
 Local NEGF = 1/49;
 ToPadic;
@@ -2694,7 +2694,7 @@ assert succeeded?
 assert result("SERIESF") =~ expr("101/13 + 101/218491*x^-5 + 101/31213*x^-4 + 101/4459*x^-3 + 101/637*x^-2
        + 101/91*x^-1 - 42/23*x - 833/8*x^2 + 1372*x^3 + 2401/2*x^4")
 
-assert result("NEGF", 0) =~ expr("padic_(7,-2,-1,1)")
+assert result("NEGF", 0) =~ expr("padic_(7,-2,1)")
 assert result("NEGF", 1) =~ expr("1/49")
 *--#] padic_to_rational :
 *--#[ padic_laurent_reconstruction :
@@ -2708,7 +2708,7 @@ CFunction padic,rat,coeff;
 Table ep();
 Fill ep = `EP';
 
-#StartPadic `$prime',5
+#StartPadic `$prime',5a,discard
 Local F = rat(70944*ep^5 - 20088*ep^4 - 5580*ep^3 + 1489*ep^2 + 126
       *ep - 31,32000*ep^5 - 3280*ep^3 + 80*ep);
 id rat(x1?,x2?) = x1/x2;
@@ -2745,7 +2745,7 @@ Local UNITNONINTEGER = padic_(7,0,100,1/2);
 FromPadic,f;
 Print;
 .sort
-#StartPadic 7,100
+#StartPadic 7,100a
 Local UNITCOMPACT = 2^64+13;
 ToPadic;
 .sort
@@ -2757,7 +2757,7 @@ Print UNITCOMPACT,UNITARGUMENT;
 
 * Conversion is independent of the active prime and context.
 CFunctions f;
-#StartPadic 7,10
+#StartPadic 7,10a
 Local INERTF = 31;
 ToPadic;
 .sort
@@ -2775,17 +2775,17 @@ assert result("UNITNEGATIVE", 0) =~ expr("f(7,0,100,-4294967309)")
 assert result("UNITSHORT", 0) =~ expr("f(7,0,100,-2147483648)")
 assert result("UNITZERO", 0) =~ expr("f(7,0,100,0)")
 assert result("UNITNONINTEGER", 0) =~ expr("padic_(7,0,100,1/2)")
-assert result("UNITCOMPACT") =~ expr("f(7,0,100,18446744073709551629)")
-assert result("UNITARGUMENT") =~ expr("g(padic_(7,0,100,18446744073709551629))")
+assert result("UNITCOMPACT") =~ expr("f(7,0,18446744073709551629)")
+assert result("UNITARGUMENT") =~ expr("g(padic_(7,0,18446744073709551629))")
 
-assert result("INERTF") =~ expr("f(7,0,10,31)")
+assert result("INERTF") =~ expr("f(7,0,31)")
 assert result("INERTOTHER") =~ expr("f(11,0,10,1)")
 assert result("INERTLEGACY") =~ expr("padic_(0,10,31)")
 *--#] padic_from_padic :
 *--#[ padic_integer_conversion :
 * Odd and even word counts around the integer-import boundary.
 #: MaxTermSize 8000
-#StartPadic 2147483647,540
+#StartPadic 2147483647,540a
 Format 255;
 Format PadicPrint off;
 * Odd and even word counts below, at and above 128 FLINT limbs.
@@ -2808,7 +2808,7 @@ Print;
 .end
 
 * Large units survive arithmetic, cancellation and shrinking.
-#StartPadic 7,100
+#StartPadic 7,100a
 Format 255;
 Format PadicPrint off;
 CFunctions f;
@@ -2824,6 +2824,7 @@ Local UNITSHRINK = UNITF-2^255;
 .sort
 FromPadic,f;
 id f(7,0,100,x?) = x;
+id f(7,0,x?) = x;
 Print;
 .end
 #require flint?
@@ -2846,7 +2847,8 @@ expected = {
 }
 expected.each do |name, unit|
   # Join continuation lines in the long decimal integers.
-  assert result(name).delete("\\") =~ expr("padic_(#{prime},0,#{precision},#{unit})")
+  fields = name.start_with?("TRANSFERNEG") ? "#{precision}," : ""
+  assert result(name).delete("\\") =~ expr("padic_(#{prime},0,#{fields}#{unit})")
 end
 
 large = 2**255+4294967295
@@ -2854,12 +2856,12 @@ assert result("UNITF") =~ expr(large.to_s)
 assert result("UNITSUM") =~ expr((large+1).to_s)
 assert result("UNITPRODUCT") =~ expr((2*large).to_s)
 assert result("UNITQUOTIENT") =~ expr(large.to_s)
-assert result("UNITZERO") =~ expr("0")
+assert result("UNITZERO") =~ expr("f(7,100,100,0)")
 assert result("UNITSHRINK") =~ expr("4294967295")
 *--#] padic_integer_conversion :
 *--#[ padic_rational_conversion :
 * Import large numerators, denominators and unequal padded lengths.
-#StartPadic 7,100
+#StartPadic 7,100a
 Format 255;
 Format PadicPrint off;
 * Numerator and denominator imports, including unequal padded lengths.
@@ -2875,7 +2877,7 @@ Print;
 .end
 
 * Denominators below and above the signed WORD boundary.
-#StartPadic 2305843009213693951,1
+#StartPadic 2305843009213693951,1a
 Format PadicPrint off;
 Local WORDSMALL = 1/2147483647;
 Local WORDLARGE = 1/2147483648;
@@ -2917,7 +2919,7 @@ assert result("WORDNUMERATOR") =~ expr("padic_(2305843009213693951,0,1,230584300
 *--#] padic_rational_conversion :
 *--#[ padic_large_primes :
 * Conversion, arithmetic and reconstruction with a multiword prime.
-#StartPadic 170141183460469231731687303715884105727,2
+#StartPadic 170141183460469231731687303715884105727,2a
 Format 255;
 Format PadicPrint off;
 Local MULTIF = 2^80;
@@ -2937,7 +2939,7 @@ Print MULTIF;
 .end
 
 * A prime immediately above the signed WORD range.
-#StartPadic 2147483659,2
+#StartPadic 2147483659,2a
 Format PadicPrint off;
 Local WORDF = 31;
 ToPadic;
@@ -2949,18 +2951,18 @@ Print WORDG;
 #require flint?
 #pend_if wordsize == 2
 assert succeeded?
-assert result("MULTIF", 0) =~ expr("padic_(170141183460469231731687303715884105727,0,2,1208925819614629174706176)")
-assert result("MULTISUM") =~ expr("padic_(170141183460469231731687303715884105727,0,2,1208925819614629174706177)")
-assert result("MULTIPRODUCT") =~ expr("padic_(170141183460469231731687303715884105727,0,2,1461501637330902918203684832716283019655932542976)")
-assert result("MULTIQUOTIENT") =~ expr("padic_(170141183460469231731687303715884105727,0,2,1208925819614629174706176)")
+assert result("MULTIF", 0) =~ expr("padic_(170141183460469231731687303715884105727,0,1208925819614629174706176)")
+assert result("MULTISUM") =~ expr("padic_(170141183460469231731687303715884105727,0,1208925819614629174706177)")
+assert result("MULTIPRODUCT") =~ expr("padic_(170141183460469231731687303715884105727,0,1461501637330902918203684832716283019655932542976)")
+assert result("MULTIQUOTIENT") =~ expr("padic_(170141183460469231731687303715884105727,0,1208925819614629174706176)")
 assert result("MULTIZERO") =~ expr("0")
 assert result("MULTIF", 1) =~ expr("1208925819614629174706176")
 
-assert result("WORDF") =~ expr("padic_(2147483659,0,2,31)")
-assert result("WORDG") =~ expr("padic_(2147483659,0,2,32)")
+assert result("WORDF") =~ expr("padic_(2147483659,0,31)")
+assert result("WORDG") =~ expr("padic_(2147483659,0,32)")
 *--#] padic_large_primes :
 *--#[ padic_rational_scaling :
-#StartPadic 7,3
+#StartPadic 7,3a
 Format PadicPrint off;
 * Rational scaling is exact; the input's stored precision remains a bound.
 Local FRACTIONUNIT = padic_(7,0,3,3);
@@ -3023,7 +3025,7 @@ Print;
 .end
 
 * Signed exact integers shift valuations and precision.
-#StartPadic 7,2
+#StartPadic 7,2a
 Format PadicPrint off;
 * Signed integer scaling uses the full unit modulus and retains input bounds.
 Local INTEGERUNIT = padic_(7,-1,2,1);
@@ -3048,7 +3050,7 @@ Print INTEGERP,INTEGERN,INTEGERF,INTEGERV,INTEGERE,INTEGERL,INTEGERH,INTEGERO,IN
 .end
 
 * Exact rational factors retain guard digits and shift absolute precision.
-#StartPadic 101,12
+#StartPadic 101,12a
 Format 255;
 Format PadicPrint off;
 * Exact rational multipliers must provide guard digits for negative valuations.
@@ -3082,8 +3084,8 @@ expected = {
   "FRACTIONNM" => "padic_(7,-2,3,8402)",
   "FRACTIONL" => "padic_(7,1,2,5)",
   "FRACTIONH" => "padic_(7,1,3,26)",
-  "FRACTIONZ" => "0",
-  "FRACTIONA" => "0",
+  "FRACTIONZ" => "padic_(7,3,3,0)",
+  "FRACTIONA" => "padic_(7,3,3,0)",
   "FRACTIONNUM" => "padic_(7,1,3,26)",
   "FRACTIONDEN" => "padic_(7,-1,2,3)",
   "FRACTIONOUTSIDE" => "padic_(7,0,3,129)",
@@ -3168,12 +3170,12 @@ expected.each do |name, value|
   unit = numerator*x % modulus
   assert result(name).gsub(/\\\s*/, "") =~ expr("padic_(101,#{valuation},#{precision},#{unit})")
 end
-assert result("ATPRECISION") =~ expr("0")
-assert result("ABOVEPRECISION") =~ expr("0")
-assert result("NEGATIVEZERO") =~ expr("0")
+assert result("ATPRECISION") =~ expr("padic_(101,12,12,0)")
+assert result("ABOVEPRECISION") =~ expr("padic_(101,12,12,0)")
+assert result("NEGATIVEZERO") =~ expr("padic_(101,12,12,0)")
 *--#] padic_rational_scaling :
 *--#[ padic_addition :
-#StartPadic 7,3
+#StartPadic 7,3a
 Format PadicPrint off;
 * Unequal valuations do not restore digits absent from the lower-precision input.
 Local ALIGNA = padic_(7,-2,3,1)+padic_(7,-1,3,2);
@@ -3206,7 +3208,7 @@ Print;
 .end
 
 * Addition uses the smaller input precision, including N <= 0.
-#StartPadic 101,12
+#StartPadic 101,12a
 Format PadicPrint off;
 Local PRECADDUNIT = padic_(101,0,3,1)+padic_(101,0,5,2);
 Local PRECADDVAL = padic_(101,-2,3,1)+padic_(101,1,5,2);
@@ -3220,7 +3222,7 @@ Print;
 
 * Cancellation of a converted negative-valuation coefficient.
 Off Statistics;
-#StartPadic 101,12
+#StartPadic 101,12a
 Local SELFA = 1/101^2;
 ToPadic;
 .sort
@@ -3245,7 +3247,7 @@ expected = {
   "ALIGNLOW" => "padic_(7,-2,1,15)",
   "ALIGNHIGH" => "padic_(7,-2,3,15979)",
   "ALIGNZ" => "padic_(7,-1,3,2)",
-  "ALIGNCANCEL" => "0",
+  "ALIGNCANCEL" => "padic_(7,3,3,0)",
   "ALIGNRAISE" => "padic_(7,0,3,1)"
 }
 expected.each do |name, value|
@@ -3257,7 +3259,7 @@ expected = {
   "SIGNLEFT" => "padic_(7,0,3,341)",
   "SIGNRIGHT" => "padic_(7,0,3,2)",
   "SIGNBOTH" => "padic_(7,0,3,335)",
-  "SIGNCANCEL" => "0",
+  "SIGNCANCEL" => "padic_(7,3,3,0)",
   "SIGNMIXED" => "padic_(7,0,3,167)",
   "SIGNREVERSE" => "padic_(7,0,3,167)",
   "SIGNNEGATIVE" => "padic_(7,0,3,166)",
@@ -3267,7 +3269,7 @@ expected.each do |name, value|
 end
 
 expected = {
-  "REDUCECANCEL" => "0",
+  "REDUCECANCEL" => "padic_(7,3,3,0)",
   "REDUCEWRAP" => "padic_(7,-1,3,1)",
   "REDUCEDIVISIBLE" => "padic_(7,1,3,1)",
   "REDUCEMIXED" => "padic_(7,-1,2,20)"
@@ -3292,7 +3294,7 @@ assert result("SELFD") =~ expr("0")
 *--#] padic_addition :
 *--#[ padic_multiplication :
 * Product precision is bounded by each input error shifted by the other valuation.
-#StartPadic 101,12
+#StartPadic 101,12a
 Format PadicPrint off;
 Local MULNEG = padic_(101,-2,12,1)*padic_(101,0,12,2);
 Local MULLOW = padic_(101,2,5,1)*padic_(101,-1,4,2);
@@ -3315,7 +3317,7 @@ end
 *--#] padic_multiplication :
 *--#[ padic_division :
 * Inversion and division retain both independent precision bounds, including N <= 0.
-#StartPadic 101,12
+#StartPadic 101,12a
 Format PadicPrint off;
 Local INV = 1/padic_(101,2,5,1);
 Local INVNEG = 1/padic_(101,-2,5,1);
@@ -3368,7 +3370,7 @@ quotients.each do |name, value|
 end
 *--#] padic_division :
 *--#[ padic_nonpositive_precision :
-#StartPadic 101,0
+#StartPadic 101,0a
 Format PadicPrint off;
 Local SMALL = -1/2*padic_(101,-3,2,3);
 Local GENERAL = -102/103*padic_(101,-3,2,3);
@@ -3376,7 +3378,7 @@ Local CONVERT = -1/(2*101^3);
 ToPadic;
 Print;
 .end
-#StartPadic 101,-2
+#StartPadic 101,-2a
 Format PadicPrint off;
 Local SMALL = -1/2*padic_(101,-5,-1,3);
 Local GENERAL = -102/103*padic_(101,-5,-1,3);
@@ -3405,7 +3407,7 @@ assert succeeded?
 end
 *--#] padic_nonpositive_precision :
 *--#[ padic_precision_isolation :
-#StartPadic 101,12
+#StartPadic 101,12a
 Format 255;
 Format PadicPrint off;
 * Each module starts with only its new expression, reusing arithmetic scratch.
@@ -3469,7 +3471,6 @@ expected = {
   "AFTERINV" => [-1, 11, 5, 3],
   "LOWRAT" => [-5, -2, 1, 1],
   "AFTERRAT" => [0, 12, 1, 3],
-  "RESET" => [0, 12, -1, 1]
 }
 expected.each do |name, value|
   valuation, precision, numerator, denominator = value
@@ -3485,12 +3486,13 @@ expected.each do |name, value|
   unit = numerator*x % modulus
   assert result(name) =~ expr("padic_(101,#{valuation},#{precision},#{unit})")
 end
+assert result("RESET") =~ expr("padic_(101,0,-1)")
 *--#] padic_precision_isolation :
 *--#[ padic_sort_in_memory :
 * Keep the default sort buffers so this identity exercises larger in-memory merges.
 #-
 Off Statistics;
-#StartPadic 7,10
+#StartPadic 7,10a,discard
 Symbols x1,...,x4;
 Local F = (x1+padic_(7,0,10,1)*x2+x3+padic_(7,0,10,1)*x4)^5;
 id x1 = 1-x2-x3-x4;
@@ -3503,7 +3505,7 @@ assert result("F") =~ expr("1")
 *--#] padic_sort_in_memory :
 *--#[ padic_sort_coefficients :
 * Malformed functions remain monomial factors, not coefficients.
-#StartPadic 7,100
+#StartPadic 7,100a,discard
 Off Statistics;
 Format 255;
 Format PadicPrint off;
@@ -3518,7 +3520,7 @@ Print;
 .end
 
 * Mixed coefficients have consistent ordering in both directions.
-#StartPadic 7,5
+#StartPadic 7,5a,discard
 Off Statistics;
 On LowFirst;
 Symbols a;
@@ -3532,7 +3534,7 @@ Print ORDERFORWARD,ORDERREVERSE,ORDERNEGATED;
 .end
 
 * Functions, dot products, powers and symbols share the same ordering.
-#StartPadic 7,100
+#StartPadic 7,100a,discard
 Off Statistics;
 On LowFirst;
 Symbols a,b;
@@ -3581,7 +3583,7 @@ assert result("OBJECTHIGH") =~ expr("0")
 * Malformed factors with small and multiword units.
 #: termsinsmall 16
 On fewerstats 1;
-#StartPadic 7,100
+#StartPadic 7,100a,discard
 Format 255;
 Format PadicPrint off;
 Symbols x1,...,x16;
@@ -3596,7 +3598,7 @@ Print;
 
 * Mixed rational and p-adic monomials merge in LowFirst order.
 #: termsinsmall 16
-#StartPadic 7,100
+#StartPadic 7,100a,discard
 Off Statistics;
 On LowFirst;
 Symbols a,b1,...,b8;
@@ -3620,7 +3622,7 @@ assert result("ORDERZERO") =~ expr("0")
 * Signed coefficients and exact rationals cancel across patches.
 * ParFORM's master merge currently adds rational carriers instead of p-adic values.
 #: termsinsmall 16
-#StartPadic 7,3
+#StartPadic 7,3a,discard
 Format PadicPrint off;
 Symbols x,b1,...,b8;
 Local SIGNF = (padic_(7,0,3,5)*x+padic_(7,0,3,3))*(1+b1+...+b8)^3;
@@ -3646,7 +3648,7 @@ assert result("SIGNNEGATIVE") =~ expr("padic_(7,0,3,342)")
 * Patch sums retain the smaller stored precision.
 * ParFORM's master merge currently adds rational carriers instead of p-adic values.
 #: termsinsmall 16
-#StartPadic 101,12
+#StartPadic 101,12a
 Format PadicPrint off;
 Symbols x,b1,...,b8;
 Local PRECBOTH = (padic_(101,0,3,1)*x+padic_(101,0,5,2))*(1+b1+...+b8)^3;
@@ -3669,7 +3671,7 @@ assert result("PRECREVERSE") =~ expr("padic_(101,0,3,1458)")
 *--#[ padic_sort_patch_growth :
 #: termsinsmall 16
 On fewerstats 1;
-#StartPadic 7,10
+#StartPadic 7,10a,discard
 Format PadicPrint off;
 Symbol x1,...,x16;
 
@@ -3691,7 +3693,7 @@ assert result("CORNER") =~ expr("x16*padic_(7,0,10,188220513) + x15 + x14 + x13 
 * Storage-size coverage lives in padic_storage_size; this fold checks ordinary algebra.
 * Existing coefficients and new literals remain inert after EndPadic.
 CFunctions f;
-#StartPadic 7,12
+#StartPadic 7,12a
 Format PadicPrint off;
 Global STOREDCOMPACT = padic_(7,0,12,4294967295);
 .sort
@@ -3735,7 +3737,7 @@ assert result("ORDERINVALID") =~ expr("padic_(7,0,12,3/2)+padic_(7,0,12,42949672
 *--#[ padic_dummy_indices :
 Indices i,j;
 CFunctions f,g;
-#StartPadic 7,100
+#StartPadic 7,100a
 Global UNIT = padic_(7,0,100,340282366920938463463374607431768211455);
 .sort
 #EndPadic
@@ -3750,7 +3752,7 @@ assert result("F") =~ expr("0")
 *--#[ padic_save_load :
 Symbols x;
 CFunctions f;
-#StartPadic 7,100
+#StartPadic 7,100a
 Global UNIT = padic_(7,0,100,340282366920938463463374607431768211455);
 .sort
 #EndPadic
@@ -3848,7 +3850,7 @@ assert result("GROWG") =~ expr(expected)
 #endif
 Symbols x;
 CFunctions f;
-#StartPadic 7,100
+#StartPadic 7,100a
 Global UNIT = padic_(7,0,100,340282366920938463463374607431768211455);
 .sort
 #EndPadic
@@ -3879,7 +3881,7 @@ assert result("F") =~ expr("2*padic_(7,0,100,34028236692093846346337460743176821
     + f(padic_(7,-2,100,-18446744073709551617))")
 *--#] padic_checkpoint_inactive :
 *--#[ padic_storage_size :
-#StartPadic 7,2000
+#StartPadic 7,2000a
 Format PadicPrint off;
 CFunctions f;
 Global F = padic_(7,0,2000,2^4096-1);
@@ -3929,7 +3931,7 @@ end
 * A normalized term exactly at MaxTermSize fits.
 * The packed coefficient and f's arguments occupy exactly 200 WORDs.
 #: maxtermsize 200
-#StartPadic 7,1080
+#StartPadic 7,1080a
 CFunctions f;
 Format 255;
 Format PadicPrint off;
@@ -3945,7 +3947,7 @@ assert output =~ expr("f(#{(1..40).to_a.join(",")})*padic_(7,0,1080,#{7**1080-1}
 *--#[ padic_normalization_size_error :
 * One more argument exceeds MaxTermSize.
 #: maxtermsize 200
-#StartPadic 7,1080
+#StartPadic 7,1080a
 CFunctions f;
 Local OVERF = f(<1>,...,<41>)*padic_(7,0,1080,-1);
 .end
@@ -3956,7 +3958,7 @@ assert stdout.scan("Term too complex during normalization").size == 1
 *--#] padic_normalization_size_error :
 *--#[ padic_scaling_size_error :
 #: maxtermsize 200
-#StartPadic 7,1080
+#StartPadic 7,1080a
 CFunctions f;
 Local F = -2*f(<1>,...,<41>)*padic_(7,0,1080,1);
 .end
@@ -3967,19 +3969,19 @@ assert stdout.scan("Term too complex during normalization").size == 1
 *--#] padic_scaling_size_error :
 *--#[ padic_normalization_scratch_error :
 #: maxtermsize 200
-#StartPadic 7,2200
+#StartPadic 7,2200a
 Local F = padic_(7,0,2200,-1);
 .end
 #require flint?
 #pend_if wordsize == 2
-assert runtime_error?("Term too complex during normalization")
-assert stdout.scan("Term too complex during normalization").size == 1
+assert runtime_error?("P-adic coefficient exceeds MaxTermSize.")
+assert stdout.scan("P-adic coefficient exceeds MaxTermSize.").size == 1
 *--#] padic_normalization_scratch_error :
 *--#[ padic_from_padic_size_error :
 #: maxtermsize 200
-#StartPadic 7,1090
+#StartPadic 7,1090a
 CFunctions f;
-Local F = -1;
+Local F = padic_(7,0,1090,-1);
 ToPadic;
 .sort
 FromPadic,f;
@@ -3990,7 +3992,7 @@ assert runtime_error?("Term too complex during normalization")
 assert stdout !~ /Term too complex after FromPadic\./
 *--#] padic_from_padic_size_error :
 *--#[ padic_prime_mismatch :
-#StartPadic 7,10
+#StartPadic 7,10a
 Format PadicPrint off;
 Local F = padic_(11,0,10,1);
 .end
@@ -4000,7 +4002,7 @@ assert runtime_error?("Prime in padic_ does not match the active p-adic prime.")
 assert return_value != 0
 *--#] padic_prime_mismatch :
 *--#[ padic_prime_mismatch_zero :
-#StartPadic 7,10
+#StartPadic 7,10a
 Local F = padic_(11,0,10,0);
 .end
 #require flint?
@@ -4009,7 +4011,7 @@ assert runtime_error?("Prime in padic_ does not match the active p-adic prime.")
 assert return_value != 0
 *--#] padic_prime_mismatch_zero :
 *--#[ padic_prime_mismatch_large :
-#StartPadic 170141183460469231731687303715884105727,2
+#StartPadic 170141183460469231731687303715884105727,2a
 Format PadicPrint off;
 Local F = padic_(618970019642690137449562111,0,2,1);
 .end
@@ -4019,13 +4021,13 @@ assert runtime_error?("Prime in padic_ does not match the active p-adic prime.")
 assert return_value != 0
 *--#] padic_prime_mismatch_large :
 *--#[ padic_prime_switch_mismatch :
-#StartPadic 7,10
+#StartPadic 7,10a
 Format PadicPrint off;
 Local F = 31;
 ToPadic;
 .sort
 #EndPadic
-#StartPadic 11,10
+#StartPadic 11,10a
 Format PadicPrint off;
 Local G = F;
 .end
