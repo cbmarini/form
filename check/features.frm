@@ -2681,7 +2681,7 @@ Print;
 * Reconstruct with negative absolute precision.
 #StartPadic 7,-1a
 Format PadicPrint off;
-Local NEGF = 1/49;
+Local NEGF = -1/49;
 ToPadic;
 Print;
 .sort
@@ -2694,8 +2694,8 @@ assert succeeded?
 assert result("SERIESF") =~ expr("101/13 + 101/218491*x^-5 + 101/31213*x^-4 + 101/4459*x^-3 + 101/637*x^-2
        + 101/91*x^-1 - 42/23*x - 833/8*x^2 + 1372*x^3 + 2401/2*x^4")
 
-assert result("NEGF", 0) =~ expr("padic_(7,-2,1)")
-assert result("NEGF", 1) =~ expr("1/49")
+assert result("NEGF", 0) =~ expr("padic_(7,-2,-1)")
+assert result("NEGF", 1) =~ expr("-1/49")
 *--#] padic_to_rational :
 *--#[ padic_laurent_reconstruction :
 #-

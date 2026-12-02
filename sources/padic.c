@@ -1175,8 +1175,20 @@ static inline void PadicReduceGeneral(PHEAD PADIC_VALUE *out, int caps)
 	if ( !modulus ) PadicError(PADIC_SIZE);
 	if ( !fmpz_is_one(fmpq_denref(out->unit)) ) {
 		// Normalization removed p factors, so the denominator is invertible.
-		fmpz_invmod(pauxprime,fmpq_denref(out->unit),modulus);
-		fmpz_mul(fmpq_numref(out->unit),fmpq_numref(out->unit),pauxprime);
+		if ( fmpz_cmp_ui(fmpq_denref(out->unit),WORD_MAX_VALUE) <= 0 ) {
+			ulong d = fmpz_get_ui(fmpq_denref(out->unit));
+			ulong r = fmpz_fdiv_ui(fmpq_numref(out->unit),d);
+			/* Canonicalisation made d coprime to p, hence to modulus.
+			   Choose c so numerator+c*modulus is exactly divisible by d.
+			   The final existing modulus handles both signs and arbitrary size. */
+			ulong c = r ? d-n_mulmod2(r,n_invmod(fmpz_fdiv_ui(modulus,d),d),d) : 0;
+			fmpz_addmul_ui(fmpq_numref(out->unit),modulus,c);
+			fmpz_divexact_ui(fmpq_numref(out->unit),fmpq_numref(out->unit),d);
+		}
+		else {
+			fmpz_invmod(pauxprime,fmpq_denref(out->unit),modulus);
+			fmpz_mul(fmpq_numref(out->unit),fmpq_numref(out->unit),pauxprime);
+		}
 		fmpz_one(fmpq_denref(out->unit));
 	}
 	fmpz_mod(fmpq_numref(out->unit),fmpq_numref(out->unit),modulus);
@@ -1423,6 +1435,96 @@ static void PadicDiv(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x,
 }
 /*
  		#] PadicDiv :
+ 		#[ PadicPackedUnitReduced :
+
+	Proves that positive packed limbs represent a unit below p^k and coprime
+	to p. The caller supplies a WORD-sized prime and k=N-v for WORD-sized N,v.
+	ULONG has twice the limb width on the supported layouts, so bit bounds,
+	shifts and the remainder recurrence fit without importing a FLINT integer.
+	A failed or inconclusive proof returns 0; it never changes the input.
+*/
+static int PadicPackedUnitReduced(const UWORD *limbs, WORD count, ULONG p, ULONG k)
+{
+#if BITSINLONG == 2*BITSINWORD && FLINT_BITS >= BITSINLONG
+	ULONG bits, pbits, base, delta, lower, shift, top, rem = 0;
+	LONG i, offset;
+	int inrange;
+	bits = (ULONG)(count-1)*BITSINWORD+FLINT_BIT_COUNT(limbs[count-1]);
+	pbits = FLINT_BIT_COUNT(p)-1;
+	/* Here k <= UWORD_MAX and pbits < BITSINWORD, so the product fits. */
+	inrange = k >= bits || k*pbits >= bits;
+	if ( !inrange ) {
+		/* Bernoulli's bound near a power of two avoids constructing p^k. */
+		pbits = FLINT_BIT_COUNT(p-1);
+		base = (ULONG)1 << pbits;
+		delta = base-p;
+		if ( delta == 0 || k <= (base-1)/delta ) {
+			lower = base-k*delta;
+			shift = pbits*(k-1);
+			top = shift+FLINT_BIT_COUNT(lower);
+			if ( bits < top ) inrange = 1;
+			else if ( bits == top ) {
+				i = (LONG)(shift/BITSINWORD); offset = (LONG)(shift%BITSINWORD);
+				top = (ULONG)limbs[i] >> offset;
+				if ( offset && i+1 < count )
+					top |= (ULONG)limbs[i+1] << (BITSINWORD-offset);
+				inrange = top < lower;
+			}
+		}
+	}
+	if ( !inrange ) return(0);
+	/* rem < p <= WORD_MAX_VALUE leaves room for the next unsigned limb. */
+	for ( i = count-1; i >= 0; i-- ) rem = ((rem << BITSINWORD)+limbs[i]) % p;
+	return(rem != 0);
+#else
+	(void)limbs; (void)count; (void)p; (void)k;
+	return(0);
+#endif
+}
+/*
+ 		#] PadicPackedUnitReduced :
+ 		#[ PadicPackedFiniteReduced :
+
+	Recognizes only finite native carriers whose positive unit and headers
+	already have the encoding PackPadic would produce. A successful proof lets
+	ReducePadic copy the value without decoding it. All other states, encodings,
+	size limits or inconclusive bounds use the existing reduction/packing path.
+	fun must be structurally valid; the caller still owns the active-prime check.
+*/
+static int PadicPackedFiniteReduced(const WORD *fun)
+{
+	const WORD *arg = fun+FUNHEAD;
+	const UWORD *limbs;
+	UWORD small;
+	WORD count;
+	LONG i;
+	ULONG p, k;
+	if ( fun[1] < FUNHEAD+8
+	 || (ULONG)fun[1]+4 > (ULONG)(AM.MaxTer/(LONG)sizeof(WORD)) ) return(0);
+	/* These fixed fields also exclude the exact three-argument encoding. */
+	if ( arg[0] != -SNUMBER || arg[1] <= 1
+	 || arg[2] != -SNUMBER || arg[4] != -SNUMBER || arg[5] <= arg[3] ) return(0);
+	p = (ULONG)arg[1]; k = (ULONG)arg[5]-(ULONG)arg[3];
+	arg += 6;
+	if ( arg[0] == -SNUMBER ) {
+		if ( fun[1] != FUNHEAD+8 || arg[1] <= 0 ) return(0);
+		small = (UWORD)arg[1]; limbs = &small; count = 1;
+	}
+	else {
+		if ( fun[1] < FUNHEAD+6+ARGHEAD+PADICLIMBHEAD+5
+		 || arg[0] != fun[1]-FUNHEAD-6 || arg[ARGHEAD] != arg[0]-ARGHEAD
+		 || !TestPadicLimbTerm(arg+ARGHEAD) ) return(0);
+		for ( i = 1; i < ARGHEAD; i++ ) if ( arg[i] != 0 ) return(0);
+		count = arg[ARGHEAD+PADICLIMBHEAD];
+		if ( count <= 0 ) return(0);
+		limbs = (const UWORD *)(arg+ARGHEAD+1+PADICLIMBHEAD);
+		/* A compact value fitting a positive WORD must be repacked as SNUMBER. */
+		if ( count == 1 && limbs[0] <= (UWORD)WORD_MAX_VALUE ) return(0);
+	}
+	return(PadicPackedUnitReduced(limbs,count,p,k));
+}
+/*
+ 		#] PadicPackedFiniteReduced :
  		#[ ReducePadic :
 
 	Reduces one validated padic_ function and packs the result into out.
@@ -1436,6 +1538,16 @@ static void PadicDiv(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x,
 */
 int ReducePadic(PHEAD WORD *out, WORD *fun)
 {
+	if ( PadicPackedFiniteReduced(fun) ) {
+		WORD *t = out, *arg = fun+FUNHEAD;
+		LONG count = fun[1]-FUNHEAD;
+		CheckPadicPrime(fun);
+		/* Rebuild the function header just as PackPadic does. The canonical
+		   arguments need only a copy; distinct buffers and out==fun are safe. */
+		*t++ = PADICFUN; *t++ = fun[1]; FILLFUN(t);
+		NCOPY(t,arg,count);
+		return(0);
+	}
 	UnpackPadic(paux1,fun);
 	PadicReduce(BHEAD paux1,0);
 	return(PadicResult(out,paux1));
@@ -1468,6 +1580,71 @@ static int AddRatToPadic(PHEAD WORD *outfun, WORD *infun, UWORD *formrat, WORD n
 }
 /*
  		#] AddRatToPadic :
+ 		#[ PadicFiniteSmallScale :
+
+	Fuses a normalized finite p-adic unit with a small canonical fraction.
+	The output is distinct from in and q and owns its FLINT integer. Declining
+	leaves all three values and the worker's modulus cache unchanged.
+	All arithmetic scratch and cache storage remains worker-private.
+*/
+static int PadicFiniteSmallScale(PHEAD PADIC_VALUE *out,
+	const PADIC_VALUE *in, const fmpq_t q)
+{
+	const slong hi = FLINT_BITS == 64 ? INT64_MAX : INT32_MAX;
+	slong signed_a, width;
+	ulong a, d, p, r, c, unsigned_width;
+	const fmpz *modulus;
+	if ( in->exact || in->v >= in->N || fmpz_sgn(fmpq_numref(in->unit)) <= 0
+	 || !fmpz_is_one(fmpq_denref(in->unit)) ) return(0);
+	/* The initial PadicReduce(in,0) established 0 < u < p^(N-v) and p does
+	   not divide u. A canonical p-unit fraction cannot change its valuation. */
+	if ( fmpq_is_zero(q) || fmpz_cmp_ui(PadicContext->p,WORD_MAX_VALUE) > 0
+	 || fmpz_cmp_si(fmpq_numref(q),-WORD_MAX_VALUE) < 0
+	 || fmpz_cmp_ui(fmpq_numref(q),WORD_MAX_VALUE) > 0
+	 || fmpz_cmp_ui(fmpq_denref(q),2) < 0
+	 || fmpz_cmp_ui(fmpq_denref(q),WORD_MAX_VALUE) > 0 ) return(0);
+	signed_a = fmpz_get_si(fmpq_numref(q));
+	a = signed_a < 0 ? (ulong)(-signed_a) : (ulong)signed_a;
+	d = fmpz_get_ui(fmpq_denref(q));
+	p = fmpz_get_ui(PadicContext->p);
+	if ( a % p == 0 || d % p == 0 ) return(0);
+	unsigned_width = (ulong)in->N-(ulong)in->v;
+	if ( unsigned_width > (ulong)hi ) return(0);
+	width = (slong)unsigned_width;
+	/* Preserve mandatory v+R range checks even if the stored bound is below
+	   the relative cap. Overflow or changed caps must use the existing path. */
+	if ( (PadicSettings->has_absolute && in->N > PadicSettings->absolute)
+	 || (PadicSettings->has_relative && (in->v > hi-PadicSettings->relative
+		|| unsigned_width > (ulong)PadicSettings->relative)) ) return(0);
+	/* If d divides u, legacy rational cancellation can remove the denominator
+	   and avoid allocating a modulus. Reuse an existing power in that case;
+	   otherwise decline before any allocation. If d does not divide u, the
+	   reduced denominator is >1 because gcd(a,d)=1, so legacy reduction must
+	   request this same checked power. No new size failure is introduced. */
+	if ( PadicAux->modulus_exponent != width
+	 && fmpz_fdiv_ui(fmpq_numref(in->unit),d) == 0 ) {
+		return(0);
+	}
+	modulus = CachedPadicModulus(BHEAD width);
+	if ( !modulus ) return(0);
+	out->v = in->v; out->N = in->N; out->exact = 0;
+	fmpz_mul_si(fmpq_numref(out->unit),fmpq_numref(in->unit),signed_a);
+	/* gcd(d,p)=1 makes M=p^width invertible modulo d. Choose c in [0,d)
+	   with n+c*M divisible by d, obtaining the same residue as n/d modulo M
+	   without preparing another PADIC_VALUE or a general rational product. */
+	r = fmpz_fdiv_ui(fmpq_numref(out->unit),d);
+	c = r ? d-n_mulmod2(r,n_invmod(fmpz_fdiv_ui(modulus,d),d),d) : 0;
+	fmpz_addmul_ui(fmpq_numref(out->unit),modulus,c);
+	fmpz_divexact_ui(fmpq_numref(out->unit),fmpq_numref(out->unit),d);
+	fmpz_one(fmpq_denref(out->unit));
+	fmpz_mod(fmpq_numref(out->unit),fmpq_numref(out->unit),modulus);
+	/* In fact p does not divide a*u/d, so this residue cannot vanish.
+	   Retaining the normal finite-zero convention is harmless defensively. */
+	if ( fmpq_is_zero(out->unit) ) out->v = out->N;
+	return(1);
+}
+/*
+ 		#] PadicFiniteSmallScale :
  		#[ MulRatToPadic :
 
 	Multiplies the padic_ function infun by the ordinary FORM rational in formrat.
@@ -1487,6 +1664,8 @@ int MulRatToPadic(PHEAD WORD *outfun, WORD *infun, UWORD *formrat, WORD nrat)
 	UnpackPadic(paux1,infun);
 	PadicReduce(BHEAD paux1,0);
 	FormRatToFmpq(pauxq1,formrat,nrat);
+	if ( PadicFiniteSmallScale(BHEAD paux3,paux1,pauxq1) )
+		return(PadicResult(outfun,paux3));
 	PadicSetRational(paux2,pauxq1);
 	PadicMul(BHEAD paux3,paux1,paux2);
 	return(PadicResult(outfun,paux3));
@@ -1706,9 +1885,11 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 		length = MaX(nnum,nden);
 		if ( length > AM.MaxTal ) return(-1);
 		for ( i = 0; i < 2*length; i++ ) out[i] = 0;
-		GetPadicInteger(fmpq_numref(pauxq1),(WORD *)out);
+		/* Integer extraction makes the numerator positive; its return value
+		   preserves the sign needed by the rational coefficient. */
+		nnum = GetPadicInteger(fmpq_numref(pauxq1),(WORD *)out);
 		GetPadicInteger(fmpq_denref(pauxq1),(WORD *)(out+length));
-		*nratout = (WORD)(fmpz_sgn(fmpq_numref(pauxq1)) < 0 ? -(2*length+1) : 2*length+1);
+		*nratout = (WORD)(nnum < 0 ? -(2*length+1) : 2*length+1);
 		out[2*length] = (UWORD)ABS(*nratout);
 		return(0);
 	}
@@ -1804,6 +1985,16 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 			goto ClearAndReturn;
 		}
 	}
+	/* A candidate can have a common power of p in its numerator and
+	   denominator. Cancelling it loses known digits, so check the reduced
+	   rational against the full stored modulus before discarding the bound. */
+	SetPadicInteger(fmpq_numref(pauxq1),out,nred);
+	SetPadicInteger(fmpq_denref(pauxq1),out+ABS(nred),ABS(nred));
+	fmpq_canonicalise(pauxq1);
+	if ( fmpz_divisible(fmpq_denref(pauxq1),PadicContext->p) ) goto ClearAndReturn;
+	fmpz_mul(ppower,fmpq_denref(pauxq1),fmpq_numref(paux1->unit));
+	fmpz_sub(ppower,ppower,fmpq_numref(pauxq1));
+	if ( !fmpz_divisible(ppower,modulus) ) goto ClearAndReturn;
 
 	/*
 		The reconstruction above returns only the rational unit. Now apply the
