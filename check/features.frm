@@ -3810,7 +3810,8 @@ Print;
 #prepare header += [2].pack("C"); header = header.ljust(512, "\0")
 #prepare units = width == 2 ? [[-1]*8, [1,0,0,0,1]] : [[-1]*4, [1,0,1]]
 #prepare functions = units.each_with_index.map do |limbs, i|
-#prepare count = limbs.length; unit = [count+9,0,count+7,13,count+3,sign*(i == 0 ? count : -count)]+limbs+[1,1,3]
+#prepare count = limbs.length; control = sign*(i == 0 ? 1 : -1) < 0 ? 1 : 0
+#prepare unit = [count+9,0,count+7,13,count+3,control]+limbs+[1,1,3]
 #prepare [127,9+unit.length,0,-16,7,-16,0,-16,100]+unit
 #prepare end
 #prepare body = functions.flatten; term = [body.length+4]+body+[1,1,3]
@@ -3919,12 +3920,12 @@ if wordsize == 4
   assert integer.include?([4,-1,1,3].pack("l*"))
   assert integer.include?([4,-1,1,-3].pack("l*"))
   assert integer.include?([8,1,0,1,1,0,0,7].pack("l*"))
-  assert !integer.include?([13,4,1,-1,1,1,3].pack("l*"))
-  assert !integer.include?([13,4,-1,-1,1,1,3].pack("l*"))
-  assert !integer.include?([13,6,3,1,0,1,1,1,3].pack("l*"))
+  assert !integer.include?([13,4,4,-1,1,1,3].pack("l*"))
+  assert !integer.include?([13,4,5,-1,1,1,3].pack("l*"))
+  assert !integer.include?([13,6,4,1,0,1,1,1,3].pack("l*"))
   assert integer.include?([-16,-2147483648].pack("l*"))
   compact = File.binread(File.join(workdir, "compact.sav"))
-  assert compact.include?([13,4,1,-1,1,1,3].pack("l*"))
+  assert compact.include?([13,4,4,-1,1,1,3].pack("l*"))
 end
 *--#] padic_storage_size :
 *--#[ padic_normalization_size_limit :

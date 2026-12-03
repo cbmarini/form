@@ -3838,8 +3838,8 @@ int TestTerm(WORD *term)
 	while ( t < tstop ) {
 		switch ( *t ) {
 #ifdef WITHFLINT
-			case PADICLIMBS:
-				if ( t != term+1 || !TestPadicLimbTerm(term) ) goto subtermsize;
+			case LIMBS:
+				if ( t != term+1 || !TestLimbTerm(term) ) goto subtermsize;
 				break;
 #endif
 			case SYMBOL:

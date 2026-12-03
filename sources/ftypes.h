@@ -346,8 +346,8 @@ typedef int (*TFUN1)(UBYTE *,int);
 #define SETEXP 11
 #define DOLLAREXPR2 12
 #ifdef WITHFLINT
-#define PADICLIMBS 13
-#define PADICLIMBHEAD 3 /* type, positive object length, signed limb count */
+#define LIMBS 13
+#define LIMBHEAD 2 /* type, total object length; unsigned opaque payload follows */
 #endif
 #define HAAKJE0 9
 #define FUNCTION 20

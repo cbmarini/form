@@ -1412,17 +1412,6 @@ void WriteArgument(WORD *t)
 	lowestlevel = 0;
 	if ( *t > 0 ) {
 		oldoutsidefun = AC.outsidefun; AC.outsidefun = 0;
-#ifdef WITHFLINT
-		if ( t[ARGHEAD] == *t-ARGHEAD && TestPadicLimbTerm(t+ARGHEAD) ) {
-			LONG size = ARGHEAD+2*(LONG)ABS(t[ARGHEAD+PADICLIMBHEAD])+2;
-			WORD *expanded;
-			expanded = Malloc1((size_t)size*sizeof(WORD),"PrintPadicUnit");
-			ExpandPadicArgument(expanded,t);
-			WriteExpression(expanded+ARGHEAD,size-ARGHEAD);
-			M_free(expanded,"PrintPadicUnit");
-		}
-		else
-#endif
 		WriteExpression(t+ARGHEAD,(LONG)(*t-ARGHEAD));
 		AC.outsidefun = oldoutsidefun;
 		goto CleanUp;
@@ -1521,6 +1510,22 @@ CleanUp:
 
 /*
  		#] WriteArgument : 
+ 		#[ WritePadicArgument :
+*/
+#ifdef WITHFLINT
+/* Decode only a recognized padic_ unit; generic arguments remain opaque.
+   Reusing WriteArgument preserves dictionaries, nesting and output state. */
+static void WritePadicArgument(WORD *arg)
+{
+	LONG size = ExpandPadicArgument(NULL,arg);
+	WORD *expanded = Malloc1((size_t)size*sizeof(WORD),"PrintPadicUnit");
+	ExpandPadicArgument(expanded,arg);
+	WriteArgument(expanded);
+	M_free(expanded,"PrintPadicUnit");
+}
+#endif
+/*
+ 		#] WritePadicArgument :
  		#[ WriteSubTerm :		WORD WriteSubTerm(sterm,first)
 
 	Writes a single subterm field to the output line.
@@ -1923,6 +1928,12 @@ int WriteSubTerm(WORD *sterm, WORD first)
 					AO.CurrentDictionary = 0;
 				while ( t < stopper ) {
 					if ( !first ) TokenToLine((UBYTE *)",");
+#ifdef WITHFLINT
+					if ( *sterm == PADICFUN && *t > 0 && t+*t == stopper
+					 && TestPadic(sterm) && TestLimbTerm(t+ARGHEAD) )
+						WritePadicArgument(t);
+					else
+#endif
 					WriteArgument(t);
 					NEXTARG(t)
 					first = 0;

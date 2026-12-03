@@ -2475,10 +2475,10 @@ WORD Compare1(PHEAD WORD *term1, WORD *term2, WORD level)
 		if ( c1 <= (FUNCTION-1)
 		|| ( c1 >= FUNCTION && functions[c1-FUNCTION].spec > 0 ) ) {
 #ifdef WITHFLINT
-			if ( c1 == PADICLIMBS ) {
+			if ( c1 == LIMBS ) {
 				/* Limbs span the full unsigned WORD range; never subtract them. */
 				while ( s1 < t1 && s2 < t2 ) {
-					if ( *s1 != *s2 ) return(PREV(*s1 < *s2 ? 1 : -1));
+					if ( *s1 != *s2 ) return(PREV((UWORD)*s1 < (UWORD)*s2 ? 1 : -1));
 					s1++; s2++;
 				}
 				if ( s1 < t1 ) return(PREV(-1));

@@ -2031,12 +2031,12 @@ nospec:				pcom[ncom++] = t;
 				ncoef = INCLENG(ncoef);
 				break;
 #ifdef WITHFLINT
-			case PADICLIMBS :
+			case LIMBS :
 /*
-				A large unit in padic_'s fourth argument is wrapped as one
-				PADICLIMBS object with coefficient 1. Leave that term unchanged.
+				A large unit in padic_'s last argument is wrapped as one
+				LIMBS object with coefficient 1. Leave that term unchanged.
 */
-				if ( !TestPadicLimbTerm(term) ) goto defaultcase;
+				if ( !TestLimbTerm(term) ) goto defaultcase;
 #ifdef WITHFLOAT
 				AT.FloatPos = 0;
 #endif
@@ -4203,12 +4203,17 @@ NoRep:
 	*/
 			if ( ncoef == 3 && n_coef[0] == 1 && n_coef[1] == 1 ) {
 				if ( withpadic == 1 ) {
-					if ( ReducePadic(BHEAD padicaccum,padicfunction) ) goto NormZero;
-					padicfunction = padicaccum;
+					if ( ReducePadic(BHEAD m,padicfunction) ) {
+						goto NormZero;
+					}
+					AT.PadicPos = m-termout;
+					m += m[1];
 				}
-				AT.PadicPos = m-termout;
-				i = padicfunction[1];
-				NCOPY(m,padicfunction,i)
+				else {
+					AT.PadicPos = m-termout;
+					i = padicfunction[1];
+					NCOPY(m,padicfunction,i)
+				}
 			}
 			else {
 				if ( MulRatToPadic(BHEAD m,padicfunction,(UWORD *)n_coef,ncoef) ) goto NormZero;

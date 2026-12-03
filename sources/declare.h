@@ -1776,7 +1776,8 @@ int StrictRounding(PHEAD WORD *, WORD, WORD, WORD);
 
 #ifdef WITHFLINT
 int TestPadic(WORD *);
-int TestPadicLimbTerm(const WORD *);
+int TestLimbTerm(const WORD *);
+LONG PadicLimbCapacity(LONG);
 int ExpandPadicArgument(WORD *, const WORD *);
 int ConvertPadicLimbs32(int32_t *, LONG, const int32_t *, int, int);
 

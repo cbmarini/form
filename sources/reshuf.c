@@ -142,7 +142,7 @@ void FunLevel(PHEAD WORD *term)
 			case SYMBOL:
 			case DOTPRODUCT:
 #ifdef WITHFLINT
-			case PADICLIMBS:
+			case LIMBS:
 #endif
 				break;
 			case VECTOR:

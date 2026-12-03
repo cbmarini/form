@@ -1991,7 +1991,7 @@ Tensors:
 				}
 			}
 #ifdef WITHFLINT
-			else if ( *term == PADICLIMBS ) term = t;
+			else if ( *term == LIMBS ) term = t;
 #endif
 			else if ( *term == HAAKJE ) term = t;
 			else {
@@ -2515,7 +2515,7 @@ static LONG ctrap=0;
 ctrap++;
   !!!*/
 #ifdef WITHFLINT
-		if ( *term == PADICLIMBS ) { term += term[1]; continue; }
+		if ( *term == LIMBS ) { term += term[1]; continue; }
 #endif
 		if ( *term == SYMBOL ) {
 			t = term + term[1];
@@ -4916,12 +4916,12 @@ ReadSaveTerm32(UBYTE *bin, UBYTE *binend, UBYTE **bout, UBYTE *boutend, UBYTE *t
 		++out; ++r;
 
 #ifdef WITHFLINT
-		if ( id == PADICLIMBS ) {
+		if ( id == LIMBS ) {
 			int32_t *object = newsubtermp-1, *converted;
 			LONG oldsize = *newsubtermp, delta, limit = AM.MaxTer/sizeof(WORD);
 			int newsize;
-			if ( oldsize < PADICLIMBHEAD+1 || oldsize > coeff-object ) return(NULL);
-			newsize = ConvertPadicLimbs32(NULL,AM.MaxTal+PADICLIMBHEAD,object,
+			if ( oldsize < PadicLimbCapacity(1) || oldsize > coeff-object ) return(NULL);
+			newsize = ConvertPadicLimbs32(NULL,PadicLimbCapacity(AM.MaxTal),object,
 				8*AO.SaveHeader.lenWORD,BITSINWORD);
 			if ( newsize < 0 ) return(NULL);
 			delta = newsize-oldsize;

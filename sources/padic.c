@@ -65,6 +65,13 @@
 #define WORD FORM_WORD
 #endif
 
+/* Match the polynomial interface's layout. Reduced-state facts must not be
+   transferred to a build with narrower FLINT exponents. */
+STATIC_ASSERT(BITSINWORD == 32);
+STATIC_ASSERT(sizeof(slong) == sizeof(int64_t));
+STATIC_ASSERT(sizeof(ulong) == sizeof(uint64_t));
+STATIC_ASSERT(FLINT_BITS == 64);
+
 /*
 	FORM keeps a single active p-adic context per run:
 	- prime p
@@ -86,13 +93,30 @@ typedef struct PADIC_SETTINGS_ {
 #define PadicSettings ((PADIC_SETTINGS *)(ActivePadicContext))
 #define PadicContext (PadicSettings->flint)
 
+/* Only the p-adic consumer interprets the first payload limb as control. */
+#define PADICLIMBHEAD (LIMBHEAD+1)
+#define PADIC_NEGATIVE 1
+#define PADIC_UNKNOWN 0
+#define PADIC_NORMALIZED 2
+#define PADIC_REDUCED 4
+#define PADIC_STATE_MASK (PADIC_NORMALIZED|PADIC_REDUCED)
+
 /* A rational unit is temporary only: stored exact padic_ functions have integer
    units. Keeping the power of p separate avoids enormous powers for large valuations. */
 typedef struct PADIC_VALUE_ {
 	fmpq_t unit;
 	slong v, N;
 	int exact;
+	int reduction; /* Facts about these fields, never about current result caps. */
 } PADIC_VALUE;
+
+/* Field access preserves lvalues and constness and evaluates x once. Writers
+   maintain reduction facts explicitly; N remains unused for exact values. */
+#define PadicUnit(x) ((x)->unit)
+#define PadicVal(x)  ((x)->v)
+#define PadicPrec(x) ((x)->N)
+#define PadicExact(x) ((x)->exact)
+#define PadicReduction(x) ((x)->reduction)
 
 enum { PADIC_RANGE = -1, PADIC_SIZE = -2, PADIC_DIVZERO = -3,
 	PADIC_UNCERTAIN = -4 };
@@ -139,20 +163,99 @@ static int PadicResult(WORD *out, PADIC_VALUE *value);
 
 /*
  	#] Includes : 
+  	#[ Value predicates :
+ 		#[ PadicIsExact :
+
+	Exact values have no finite precision bound; their N field is unused.
+*/
+static inline int PadicIsExact(const PADIC_VALUE *value)
+{
+	return(PadicExact(value));
+}
+/*
+ 		#] PadicIsExact :
+ 		#[ PadicIsReduced :
+
+	Reads the stored reduction fact; does not prove it or apply current caps.
+*/
+static inline int PadicIsReduced(const PADIC_VALUE *value)
+{
+	return(PadicReduction(value) == PADIC_REDUCED);
+}
+/*
+ 		#] PadicIsReduced :
+ 		#[ PadicIsNormalized :
+
+	Full reduction also establishes normalization.
+*/
+static inline int PadicIsNormalized(const PADIC_VALUE *value)
+{
+	return(PadicReduction(value) != PADIC_UNKNOWN);
+}
+/*
+ 		#] PadicIsNormalized :
+ 		#[ PadicUnitIsZero :
+
+	Tests the unit only, covering both exact zero and finite zero balls.
+*/
+static inline int PadicUnitIsZero(const PADIC_VALUE *value)
+{
+	return(fmpq_is_zero(PadicUnit(value)));
+}
+/*
+ 		#] PadicUnitIsZero :
+ 		#[ PadicIsExactZero :
+
+	Exact zero removes uncertainty, including in products with finite values.
+*/
+static inline int PadicIsExactZero(const PADIC_VALUE *value)
+{
+	return(PadicIsExact(value) && PadicUnitIsZero(value));
+}
+/*
+ 		#] PadicIsExactZero :
+ 		#[ PadicIsZeroBall :
+
+	A finite zero unit denotes O(p^N), retaining its precision bound.
+*/
+static inline int PadicIsZeroBall(const PADIC_VALUE *value)
+{
+	return(!PadicIsExact(value) && PadicUnitIsZero(value));
+}
+/*
+ 		#] PadicIsZeroBall :
+ 		#[ PadicUnitIsInteger :
+
+	Tests integrality of the rational unit, independently of its valuation.
+*/
+static inline int PadicUnitIsInteger(const PADIC_VALUE *value)
+{
+	return(fmpz_is_one(fmpq_denref(PadicUnit(value))));
+}
+/*
+ 		#] PadicUnitIsInteger :
+  	#] Value predicates :
   	#[ Context and auxiliary storage :
  		#[ InitPadicAux :
 
 	Initializes one worker's rational units, display value and modulus cache.
-	The state fields of p1, p2 and p3 are set by the operations that fill them.
+	Initialize scalar fields too: scratch reuse must never inherit knowledge.
 	Each value carries its own precision, and powers are allocated only when
 	requested.
 */
 static void InitPadicAux(PADIC_AUX *aux)
 {
-	fmpq_init(aux->p1.unit); fmpq_init(aux->p2.unit); fmpq_init(aux->p3.unit);
+	fmpq_init(PadicUnit(&aux->p1));
+	fmpq_init(PadicUnit(&aux->p2));
+	fmpq_init(PadicUnit(&aux->p3));
+	PadicVal(&aux->p1) = PadicVal(&aux->p2) = PadicVal(&aux->p3) = 0;
+	PadicPrec(&aux->p1) = PadicPrec(&aux->p2) = PadicPrec(&aux->p3) = 0;
+	PadicExact(&aux->p1) = PadicExact(&aux->p2) = PadicExact(&aux->p3) = 1;
+	PadicReduction(&aux->p1) = PadicReduction(&aux->p2) = PadicReduction(&aux->p3) = PADIC_UNKNOWN;
 	padic_init(aux->display);
 	fmpq_init(aux->q1);
-	fmpz_init(aux->prime); fmpz_init(aux->modulus);
+	fmpz_init(aux->prime);
+	fmpz_init(aux->modulus);
 	aux->modulus_exponent = -1;
 }
 /*
@@ -164,10 +267,13 @@ static void InitPadicAux(PADIC_AUX *aux)
 */
 static void ClearSinglePadicAux(PADIC_AUX *aux)
 {
-	fmpq_clear(aux->p1.unit); fmpq_clear(aux->p2.unit); fmpq_clear(aux->p3.unit);
+	fmpq_clear(aux->p1.unit);
+	fmpq_clear(aux->p2.unit);
+	fmpq_clear(aux->p3.unit);
 	padic_clear(aux->display);
 	fmpq_clear(aux->q1);
-	fmpz_clear(aux->prime); fmpz_clear(aux->modulus);
+	fmpz_clear(aux->prime);
+	fmpz_clear(aux->modulus);
 }
 /*
  		#] ClearSinglePadicAux :
@@ -213,7 +319,9 @@ static void ClearPadicAux(void)
 #ifdef WITHPTHREADS
 	int id, totnum = AM.totalnumberofthreads;
 	/* Startup errors can precede allocation of the thread-private structures. */
-	if ( AB == NULL || AB[0] == NULL ) return;
+	if ( AB == NULL || AB[0] == NULL ) {
+		return;
+	}
 	totnum += GetNumberOfSortBots(totnum - 1);
 	for ( id = 0; id < totnum; id++ ) {
 		if ( AB[id]->T.padic_aux_ ) {
@@ -288,8 +396,10 @@ int StartPadicSystem(UBYTE *p, int hasA, LONG absolute, int hasR, LONG relative,
 		PadicPrecision = hasA ? absolute : 0;
 		settings = Malloc1(sizeof(PADIC_SETTINGS),"PadicContext");
 		padic_ctx_init(settings->flint,prime,0,0,PADIC_SERIES);
-		settings->has_absolute = hasA; settings->absolute = absolute;
-		settings->has_relative = hasR; settings->relative = relative;
+		settings->has_absolute = hasA;
+		settings->absolute = absolute;
+		settings->has_relative = hasR;
+		settings->relative = relative;
 		settings->discard = discard;
 		ActivePadicContext = settings;
 		AllocatePadicAux();
@@ -314,8 +424,12 @@ int StartPadicSystem(UBYTE *p, int hasA, LONG absolute, int hasR, LONG relative,
 */
 int SetPadicMode(int discard)
 {
-	if ( !PadicActive ) return(1);
-	if ( discard != 0 && discard != 1 ) return(2);
+	if ( !PadicActive ) {
+		return(1);
+	}
+	if ( discard != 0 && discard != 1 ) {
+		return(2);
+	}
 	PadicSettings->discard = discard;
 	return(0);
 }
@@ -361,10 +475,18 @@ void ClearPadicSystem(void)
 static void PadicError(int error)
 {
 	MLOCK(ErrorMessageLock);
-	if ( error == PADIC_UNCERTAIN ) MesPrint("Insufficient precision for a possibly zero p-adic divisor.");
-	else if ( error == PADIC_DIVZERO ) MesPrint("Division by zero in p-adic arithmetic.");
-	else if ( error == PADIC_SIZE ) MesPrint("P-adic coefficient exceeds MaxTermSize.");
-	else MesPrint("P-adic exponent or precision out of range.");
+	if ( error == PADIC_UNCERTAIN ) {
+		MesPrint("Insufficient precision for a possibly zero p-adic divisor.");
+	}
+	else if ( error == PADIC_DIVZERO ) {
+		MesPrint("Division by zero in p-adic arithmetic.");
+	}
+	else if ( error == PADIC_SIZE ) {
+		MesPrint("P-adic coefficient exceeds MaxTermSize.");
+	}
+	else {
+		MesPrint("P-adic exponent or precision out of range.");
+	}
 	MUNLOCK(ErrorMessageLock);
 	Terminate(-1);
 }
@@ -378,9 +500,11 @@ static void PadicError(int error)
 */
 static void PadicAddExponent(slong *out, slong a, slong b)
 {
-	const slong hi = FLINT_BITS == 64 ? INT64_MAX : INT32_MAX;
+	const slong hi = INT64_MAX;
 	const slong lo = -hi-1;
-	if ( (b > 0 && a > hi-b) || (b < 0 && a < lo-b) ) PadicError(PADIC_RANGE);
+	if ( (b > 0 && a > hi-b) || (b < 0 && a < lo-b) ) {
+		PadicError(PADIC_RANGE);
+	}
 	*out = a+b;
 }
 /*
@@ -393,9 +517,11 @@ static void PadicAddExponent(slong *out, slong a, slong b)
 */
 static void PadicSubExponent(slong *out, slong a, slong b)
 {
-	const slong hi = FLINT_BITS == 64 ? INT64_MAX : INT32_MAX;
+	const slong hi = INT64_MAX;
 	const slong lo = -hi-1;
-	if ( (b < 0 && a > hi+b) || (b > 0 && a < lo+b) ) PadicError(PADIC_RANGE);
+	if ( (b < 0 && a > hi+b) || (b > 0 && a < lo+b) ) {
+		PadicError(PADIC_RANGE);
+	}
 	*out = a-b;
 }
 /*
@@ -427,8 +553,11 @@ static int PadicPowerFits(ulong exponent, LONG words)
 */
 static void PadicCopy(PADIC_VALUE *out, const PADIC_VALUE *in)
 {
-	fmpq_set(out->unit,in->unit);
-	out->v = in->v; out->N = in->N; out->exact = in->exact;
+	fmpq_set(PadicUnit(out),PadicUnit(in));
+	PadicVal(out) = PadicVal(in);
+	PadicPrec(out) = PadicPrec(in);
+	PadicExact(out) = PadicIsExact(in);
+	PadicReduction(out) = PadicReduction(in);
 }
 /*
  		#] PadicCopy :
@@ -448,7 +577,9 @@ static void PadicCopy(PADIC_VALUE *out, const PADIC_VALUE *in)
 static const fmpz *CachedPadicModulus(PHEAD slong exponent)
 {
 	if ( exponent <= 0
-	 || !PadicPowerFits((ulong)exponent,AM.MaxTer/(LONG)sizeof(WORD)) ) return(NULL);
+	 || !PadicPowerFits((ulong)exponent,AM.MaxTer/(LONG)sizeof(WORD)) ) {
+		return(NULL);
+	}
 	if ( PadicAux->modulus_exponent != exponent ) {
 		fmpz_pow_ui(PadicAux->modulus,PadicContext->p,(ulong)exponent);
 		PadicAux->modulus_exponent = exponent;
@@ -473,11 +604,11 @@ static const fmpz *CachedPadicModulus(PHEAD slong exponent)
 	The prime p must match the active p-adic context configured through
 	#StartPadic / #EndPadic. Both p and u are stored as FORM integers with
 	denominator 1 on input. Inactive normalization preserves the unit encoding.
-	Active arithmetic packs units as -SNUMBER or a private PADICLIMBS object
-	in a one-term argument with coefficient 1/1. Its positive length
-	is PADICLIMBHEAD+n; its signed count is +/-n, followed by n unsigned
-	FORM limbs, least significant first. Zero uses -SNUMBER. Recognition and
-	FromPadic do not require an active context.
+	Active arithmetic packs every unit in a LIMBS object, wrapped in a
+	one-term argument with coefficient 1/1. The first payload limb stores
+	p-adic sign and knowledge; remaining limbs are the unsigned magnitude,
+	least significant first. Zero has one nonnegative zero limb. Recognition
+	and FromPadic do not require an active context.
 
 		#] Explanations :
  		#[ GetPadicInteger :
@@ -489,7 +620,7 @@ static const fmpz *CachedPadicModulus(PHEAD slong exponent)
 */
 static WORD GetPadicInteger(fmpz_t in, WORD *out)
 {
-#if BITSINWORD == 32 && FLINT_BITS == 64 && GMP_NUMB_BITS == 64 && GMP_NAIL_BITS == 0 && defined(mpz_limbs_read)
+#if GMP_NUMB_BITS == 64 && GMP_NAIL_BITS == 0 && defined(mpz_limbs_read)
 	slong n = fmpz_size(in), i;
 	if ( n > 2 && fmpz_sgn(in) > 0 ) {
 		mpz_t view;
@@ -502,7 +633,9 @@ static WORD GetPadicInteger(fmpz_t in, WORD *out)
 			out[2*i+1] = (WORD)(UWORD)(limbs[i] >> BITSINWORD);
 		}
 		flint_mpz_clear_readonly(view);
-		if ( out[count-1] == 0 ) count--;
+		if ( out[count-1] == 0 ) {
+			count--;
+		}
 		return(count);
 	}
 #endif
@@ -514,23 +647,31 @@ static WORD GetPadicInteger(fmpz_t in, WORD *out)
 
 	Converts the internal FORM integer encoding to a FLINT integer.
 	On the supported limb layout, combine at most 256 FORM words in a fixed
-	128-limb (1 KiB) buffer. Other layouts and sizes use the shared conversion.
+	128-limb (1 KiB) buffer. Other GMP layouts and sizes use the shared conversion.
 */
 static void SetPadicInteger(fmpz_t out, UWORD *in, WORD count)
 {
-#if BITSINWORD == 32 && FLINT_BITS == 64 && GMP_NUMB_BITS == 64 && GMP_NAIL_BITS == 0
+#if GMP_NUMB_BITS == 64 && GMP_NAIL_BITS == 0
 	LONG n = count, i;
-	if ( n < 0 ) n = -n;
+	if ( n < 0 ) {
+		n = -n;
+	}
 	if ( n > 4 && n <= 256 ) {
 		ulong limbs[128];
-		while ( n > 0 && in[n-1] == 0 ) n--;
+		while ( n > 0 && in[n-1] == 0 ) {
+			n--;
+		}
 		if ( n > 4 ) {
 			for ( i = 0; i < (n+1)/2; i++ ) {
 				limbs[i] = (ulong)in[2*i];
-				if ( 2*i+1 < n ) limbs[i] |= (ulong)in[2*i+1] << BITSINWORD;
+				if ( 2*i+1 < n ) {
+					limbs[i] |= (ulong)in[2*i+1] << BITSINWORD;
+				}
 			}
 			fmpz_set_ui_array(out,limbs,(slong)((n+1)/2));
-			if ( count < 0 ) fmpz_neg(out,out);
+			if ( count < 0 ) {
+				fmpz_neg(out,out);
+			}
 			return;
 		}
 	}
@@ -539,38 +680,66 @@ static void SetPadicInteger(fmpz_t out, UWORD *in, WORD count)
 }
 /*
  		#] SetPadicInteger :
- 		#[ TestPadicLimbTerm :
+ 		#[ TestLimbTerm :
+	Validate only an opaque one-object term and its unit coefficient.
+	Payload words have no generic numeric, sign or reduction interpretation.
 */
-int TestPadicLimbTerm(const WORD *term)
+int TestLimbTerm(const WORD *term)
 {
-	LONG n;
-	if ( term[0] < PADICLIMBHEAD+5 || term[1] != PADICLIMBS ) return(0);
-	if ( term[2] != term[0]-4 || term[3] == WORD_MIN_VALUE ) return(0);
-	n = ABS(term[3]);
-	if ( n == 0 || term[2] != PADICLIMBHEAD+n ) return(0);
-	if ( (UWORD)term[PADICLIMBHEAD+n] == 0 ) return(0);
+	if ( term[0] < LIMBHEAD+5 || term[1] != LIMBS ) {
+		return(0);
+	}
+	if ( term[2] != term[0]-4 ) {
+		return(0);
+	}
 	return(term[term[0]-3] == 1 && term[term[0]-2] == 1
 		&& term[term[0]-1] == 3);
 }
 /*
- 		#] TestPadicLimbTerm :
+ 		#] TestLimbTerm :
+ 		#[ PadicLimbCapacity :
+	Return the object capacity for at most count p-adic magnitude limbs.
+	The caller supplies a nonnegative count bounded so the overhead fits LONG.
+*/
+LONG PadicLimbCapacity(LONG count)
+{
+	return(count+PADICLIMBHEAD);
+}
+/*
+ 		#] PadicLimbCapacity :
  		#[ ExpandPadicArgument :
-	Write a validated PADICLIMBS argument as an ordinary integer.
-	Callers must provide enough output space and ensure the length fits in WORD.
+	Write a validated p-adic LIMBS argument as an ordinary integer.
+	With out NULL, return the required output length without writing. Otherwise
+	callers must provide that space and ensure the length fits in WORD.
 */
 int ExpandPadicArgument(WORD *out, const WORD *arg)
 {
 	const WORD *limbs = arg+ARGHEAD+1+PADICLIMBHEAD;
-	WORD count = arg[ARGHEAD+PADICLIMBHEAD];
-	LONG n = ABS(count), size = ARGHEAD+2*n+2, i;
+	WORD control = arg[ARGHEAD+1+LIMBHEAD];
+	LONG n = arg[ARGHEAD+2]-PADICLIMBHEAD, size = ARGHEAD+2*n+2, i;
+	/* Export canonical short arguments too, so ordinary literal matching
+	   immediately sees small/zero units in its usual numeric representation. */
+	if ( n == 1 && (UWORD)limbs[0] <= (UWORD)WORD_MAX_VALUE+(control & PADIC_NEGATIVE) ) {
+		if ( out ) {
+			out[0] = -SNUMBER;
+			out[1] = control & PADIC_NEGATIVE ? UWordToWord((UWORD)0-(UWORD)limbs[0]) : limbs[0];
+		}
+		return(2);
+	}
+	if ( !out ) {
+		return((int)size);
+	}
 	*out++ = (WORD)size;
 	*out++ = 0;
 	FILLARG(out);
 	*out++ = (WORD)(2*n+2);
-	i = n; NCOPY(out,limbs,i);
+	i = n;
+	NCOPY(out,limbs,i);
 	*out++ = 1;
-	for ( i = 1; i < n; i++ ) *out++ = 0;
-	*out = (WORD)(count < 0 ? -(2*n+1) : 2*n+1);
+	for ( i = 1; i < n; i++ ) {
+		*out++ = 0;
+	}
+	*out = (WORD)(control & PADIC_NEGATIVE ? -(2*n+1) : 2*n+1);
 	return((int)size);
 }
 /*
@@ -586,16 +755,24 @@ static int TestNativePadicShape(const WORD *fun)
 {
 	const WORD *arg;
 	WORD length = fun[1];
-	if ( length < FUNHEAD+8 ) return(0);
+	if ( length < FUNHEAD+8 ) {
+		return(0);
+	}
 	arg = fun+FUNHEAD;
 	if ( arg[0] != -SNUMBER || arg[1] <= 1
-	 || arg[2] != -SNUMBER || arg[4] != -SNUMBER ) return(0);
+	 || arg[2] != -SNUMBER || arg[4] != -SNUMBER ) {
+		return(0);
+	}
 	arg += 6;
-	if ( arg[0] == -SNUMBER ) return(length == FUNHEAD+8);
+	if ( arg[0] == -SNUMBER ) {
+		return(length == FUNHEAD+8);
+	}
 	if ( length < FUNHEAD+6+ARGHEAD+PADICLIMBHEAD+5
 	 || arg[0] != length-FUNHEAD-6
-	 || arg[ARGHEAD] != arg[0]-ARGHEAD ) return(0);
-	return(TestPadicLimbTerm(arg+ARGHEAD));
+	 || arg[ARGHEAD] != arg[0]-ARGHEAD ) {
+		return(0);
+	}
+	return(TestLimbTerm(arg+ARGHEAD));
 }
 /*
  		#] TestNativePadicShape :
@@ -607,6 +784,7 @@ static int TestNativePadicShape(const WORD *fun)
 	p must be an integer greater than 1, v and N must fit the signed LONG
 	range, and u must be an integer or a valid compact limb argument. This checks
 	shape only: primality, the active prime and unit reduction are separate.
+	Native reduction flags are trusted facts from the p-adic producers.
 	Malformed shapes can therefore continue through ordinary function handling.
 
 	Return value:
@@ -618,7 +796,9 @@ int TestPadic(WORD *fun)
 	WORD *f, *fstop;
 	WORD nargs, nnum, i;
 	ULONG x;
-	if ( TestNativePadicShape(fun) ) return(1);
+	if ( TestNativePadicShape(fun) ) {
+		return(1);
+	}
 	f = fun + FUNHEAD;
 	fstop = fun + fun[1];
 	nargs = 0;
@@ -626,29 +806,49 @@ int TestPadic(WORD *fun)
 		nargs++;
 		NEXTARG(f);
 	}
-	if ( (nargs != 3 && nargs != 4) || f != fstop ) return(0);
+	if ( (nargs != 3 && nargs != 4) || f != fstop ) {
+		return(0);
+	}
 
 	f = fun + FUNHEAD;
 	/* p: integer greater than 1. Matching the active prime is checked separately. */
 	if ( *f == -SNUMBER ) {
-		if ( f[1] <= 1 ) return(0);
+		if ( f[1] <= 1 ) {
+			return(0);
+		}
 		f += 2;
 	}
 	else {
-		if ( *f < ARGHEAD+4 || f[*f-1] <= 0 ) return(0);
+		if ( *f < ARGHEAD+4 || f[*f-1] <= 0 ) {
+			return(0);
+		}
 		nnum = (WORD)((f[*f-1]-1)/2);
-		if ( nnum <= 0 ) return(0);
-		if ( *f != ARGHEAD + 2*nnum + 2 ) return(0);
-		if ( f[ARGHEAD] != 2*nnum + 2 ) return(0);
-		if ( f[ARGHEAD+nnum+1] != 1 ) return(0);
+		if ( nnum <= 0 ) {
+			return(0);
+		}
+		if ( *f != ARGHEAD + 2*nnum + 2 ) {
+			return(0);
+		}
+		if ( f[ARGHEAD] != 2*nnum + 2 ) {
+			return(0);
+		}
+		if ( f[ARGHEAD+nnum+1] != 1 ) {
+			return(0);
+		}
 		for ( i = 1; i < nnum; i++ ) {
-			if ( f[ARGHEAD+nnum+1+i] != 0 ) return(0);
+			if ( f[ARGHEAD+nnum+1+i] != 0 ) {
+				return(0);
+			}
 		}
 		if ( (UWORD)f[ARGHEAD+1] <= 1 ) {
 			for ( i = 1; i < nnum; i++ ) {
-				if ( f[ARGHEAD+1+i] != 0 ) break;
+				if ( f[ARGHEAD+1+i] != 0 ) {
+					break;
+				}
 			}
-			if ( i == nnum ) return(0);
+			if ( i == nnum ) {
+				return(0);
+			}
 		}
 		f += *f;
 	}
@@ -657,12 +857,22 @@ int TestPadic(WORD *fun)
 		f += 2;
 	}
 	else {
-		if ( *f != ARGHEAD+6 ) return(0);
-		if ( ABS(f[ARGHEAD+5]) != 5 ) return(0);
-		if ( f[ARGHEAD+3] != 1 ) return(0);
-		if ( f[ARGHEAD+4] != 0 ) return(0);
+		if ( *f != ARGHEAD+6 ) {
+			return(0);
+		}
+		if ( ABS(f[ARGHEAD+5]) != 5 ) {
+			return(0);
+		}
+		if ( f[ARGHEAD+3] != 1 ) {
+			return(0);
+		}
+		if ( f[ARGHEAD+4] != 0 ) {
+			return(0);
+		}
 		x = ((ULONG)(UWORD)f[ARGHEAD+2] << BITSINWORD) + (UWORD)f[ARGHEAD+1];
-		if ( x > (ULONG)LONG_MAX_VALUE+(f[ARGHEAD+5] < 0) ) return(0);
+		if ( x > (ULONG)LONG_MAX_VALUE+(f[ARGHEAD+5] < 0) ) {
+			return(0);
+		}
 		f += *f;
 	}
 	if ( nargs == 4 ) {
@@ -672,12 +882,22 @@ int TestPadic(WORD *fun)
 			f += 2;
 		}
 		else {
-			if ( *f != ARGHEAD+6 ) return(0);
-			if ( ABS(f[ARGHEAD+5]) != 5 ) return(0);
-			if ( f[ARGHEAD+3] != 1 ) return(0);
-			if ( f[ARGHEAD+4] != 0 ) return(0);
+			if ( *f != ARGHEAD+6 ) {
+				return(0);
+			}
+			if ( ABS(f[ARGHEAD+5]) != 5 ) {
+				return(0);
+			}
+			if ( f[ARGHEAD+3] != 1 ) {
+				return(0);
+			}
+			if ( f[ARGHEAD+4] != 0 ) {
+				return(0);
+			}
 			x = ((ULONG)(UWORD)f[ARGHEAD+2] << BITSINWORD) + (UWORD)f[ARGHEAD+1];
-			if ( x > (ULONG)LONG_MAX_VALUE+(f[ARGHEAD+5] < 0) ) return(0);
+			if ( x > (ULONG)LONG_MAX_VALUE+(f[ARGHEAD+5] < 0) ) {
+				return(0);
+			}
 			f += *f;
 		}
 	}
@@ -686,19 +906,30 @@ int TestPadic(WORD *fun)
 	if ( *f == -SNUMBER ) {
 		f += 2;
 	}
-	else if ( *f > 0 && f[ARGHEAD] == *f-ARGHEAD && TestPadicLimbTerm(f+ARGHEAD) ) {
+	else if ( *f >= ARGHEAD+PADICLIMBHEAD+5 && f[ARGHEAD] == *f-ARGHEAD
+	 && TestLimbTerm(f+ARGHEAD) ) {
 		return(1);
 	}
 	else {
 		nnum = (WORD)((ABS(fstop[-1])-1)/2);
-		if ( nnum <= 0 ) return(0);
-		if ( *f != ARGHEAD + 2*nnum + 2 ) return(0);
-		if ( f[ARGHEAD] != 2*nnum + 2 ) return(0);
+		if ( nnum <= 0 ) {
+			return(0);
+		}
+		if ( *f != ARGHEAD + 2*nnum + 2 ) {
+			return(0);
+		}
+		if ( f[ARGHEAD] != 2*nnum + 2 ) {
+			return(0);
+		}
 		/* Denominator must be exactly 1. */
 		f += ARGHEAD + nnum + 1;
-		if ( f[0] != 1 ) return(0);
+		if ( f[0] != 1 ) {
+			return(0);
+		}
 		for ( i = 1; i < nnum; i++ ) {
-			if ( f[i] != 0 ) return(0);
+			if ( f[i] != 0 ) {
+				return(0);
+			}
 		}
 	}
 	return(1);
@@ -715,7 +946,9 @@ void CheckPadicPrime(WORD *fun)
 	WORD *f = fun + FUNHEAD;
 	int matches;
 
-	if ( !PadicActive ) return;
+	if ( !PadicActive ) {
+		return;
+	}
 	if ( *f == -SNUMBER ) {
 		matches = fmpz_equal_si(PadicContext->p,(slong)f[1]);
 	}
@@ -768,30 +1001,31 @@ static void UnpackPadic(PADIC_VALUE *out, WORD *fun)
 		nargs++;
 		NEXTARG(arg);
 	}
-	out->exact = nargs == 3;
+	PadicExact(out) = nargs == 3;
+	PadicReduction(out) = PADIC_UNKNOWN; /* Ordinary numbers/text cannot assert facts. */
 	
 	/* Decode v */
 	if ( *f == -SNUMBER ) {
-		out->v = (slong)f[1];
+		PadicVal(out) = (slong)f[1];
 		f += 2;
 	}
 	else {
 		x = ((ULONG)(UWORD)f[ARGHEAD+2] << BITSINWORD) + (UWORD)f[ARGHEAD+1];
-		out->v = (slong)((f[ARGHEAD+5] < 0) ? ULongToLong(-x) : ULongToLong(x));
+		PadicVal(out) = (slong)((f[ARGHEAD+5] < 0) ? ULongToLong(-x) : ULongToLong(x));
 		f += *f;
 	}
 
 	/* Only the finite form stores N; exact values leave it at an unused zero. */
-	out->N = 0;
-	if ( !out->exact ) {
+	PadicPrec(out) = 0;
+	if ( !PadicIsExact(out) ) {
 
 		if ( *f == -SNUMBER ) {
-			out->N = (slong)f[1];
+			PadicPrec(out) = (slong)f[1];
 			f += 2;
 		}
 		else {
 			x = ((ULONG)(UWORD)f[ARGHEAD+2] << BITSINWORD) + (UWORD)f[ARGHEAD+1];
-			out->N = (slong)((f[ARGHEAD+5] < 0) ? ULongToLong(-x) : ULongToLong(x));
+			PadicPrec(out) = (slong)((f[ARGHEAD+5] < 0) ? ULongToLong(-x) : ULongToLong(x));
 			f += *f;
 		}
 
@@ -799,21 +1033,30 @@ static void UnpackPadic(PADIC_VALUE *out, WORD *fun)
 
 	/* Decode the integer unit into the numerator of the rational scratch value. */
 	if ( *f == -SNUMBER ) {
-		fmpz_set_si(fmpq_numref(out->unit),(slong)(f[1]));
+		fmpz_set_si(fmpq_numref(PadicUnit(out)),(slong)(f[1]));
 	}
 	/* An ordinary integer's term consists only of its coefficient. */
 	else if ( f[ARGHEAD] == ABS(f[*f-1])+1 ) {
 		WORD size = f[*f-1], nnum = (WORD)((ABS(size)-1)/2);
-		while ( nnum && f[ARGHEAD+nnum] == 0 ) nnum--;
-		SetPadicInteger(fmpq_numref(out->unit),(UWORD *)(f+ARGHEAD+1),
+		while ( nnum && f[ARGHEAD+nnum] == 0 ) {
+			nnum--;
+		}
+		SetPadicInteger(fmpq_numref(PadicUnit(out)),(UWORD *)(f+ARGHEAD+1),
 			(size < 0) ? -nnum : nnum);
 	}
 	else {
-		/* Compact units store a signed limb count followed by the magnitude. */
-		SetPadicInteger(fmpq_numref(out->unit),(UWORD *)(f+ARGHEAD+1+PADICLIMBHEAD),
-			f[ARGHEAD+PADICLIMBHEAD]);
+		WORD control = f[ARGHEAD+1+LIMBHEAD];
+		WORD count = f[ARGHEAD+2]-PADICLIMBHEAD;
+		if ( count == 1 && f[ARGHEAD+1+PADICLIMBHEAD] == 0 ) {
+			fmpz_zero(fmpq_numref(PadicUnit(out)));
+		}
+		else {
+			SetPadicInteger(fmpq_numref(PadicUnit(out)),(UWORD *)(f+ARGHEAD+1+PADICLIMBHEAD),
+				control & PADIC_NEGATIVE ? -count : count);
+		}
+		PadicReduction(out) = control & PADIC_STATE_MASK;
 	}
-	fmpz_one(fmpq_denref(out->unit));
+	fmpz_one(fmpq_denref(PadicUnit(out)));
 }
 /*
  		#] UnpackPadic :
@@ -833,48 +1076,50 @@ static void UnpackPadic(PADIC_VALUE *out, WORD *fun)
 static int PadicPackedSize(const PADIC_VALUE *in)
 {
 	ulong words = FUNHEAD, limbs;
-	slong small;
 	int i;
-	if ( fmpz_cmp_ui(PadicContext->p,WORD_MAX_VALUE) <= 0 ) words += 2;
+	if ( fmpz_cmp_ui(PadicContext->p,WORD_MAX_VALUE) <= 0 ) {
+		words += 2;
+	}
 	else {
 		limbs = (fmpz_bits(PadicContext->p)+BITSINWORD-1)/BITSINWORD;
 		words += ARGHEAD+2*limbs+2;
 	}
-	for ( i = 0; i < (in->exact ? 1 : 2); i++ ) {
-		slong value = i == 0 ? in->v : in->N;
+	for ( i = 0; i < (PadicIsExact(in) ? 1 : 2); i++ ) {
+		slong value = i == 0 ? PadicVal(in) : PadicPrec(in);
 		words += value >= WORD_MIN_VALUE && value <= WORD_MAX_VALUE ? 2 : ARGHEAD+6;
 	}
-	if ( fmpz_fits_si(fmpq_numref(in->unit))
-	 && (small = fmpz_get_si(fmpq_numref(in->unit)),small >= WORD_MIN_VALUE && small <= WORD_MAX_VALUE) ) words += 2;
-	else {
-		limbs = (fmpz_bits(fmpq_numref(in->unit))+BITSINWORD-1)/BITSINWORD;
-		words += ARGHEAD+1+PADICLIMBHEAD+limbs+3;
+	limbs = (fmpz_bits(fmpq_numref(PadicUnit(in)))+BITSINWORD-1)/BITSINWORD;
+	words += ARGHEAD+1+PADICLIMBHEAD+(limbs ? limbs : 1)+3;
+	if ( words > WORD_MAX_VALUE || words+4 > (ulong)(AM.MaxTer/(LONG)sizeof(WORD)) ) {
+		return(PADIC_SIZE);
 	}
-	if ( words > WORD_MAX_VALUE || words+4 > (ulong)(AM.MaxTer/(LONG)sizeof(WORD)) ) return(PADIC_SIZE);
 	return((int)words);
 }
 /*
  		#] PadicPackedSize :
  		#[ PackPadic :
 
-	Writes a normalized padic value into fun using the active prime:
+	Writes a fully reduced padic value into fun using the active prime:
 	- exact: padic_(p,v,u),
 	- finite: padic_(p,v,N,u), including padic_(p,N,N,0) for a zero ball.
-	The unit must be integral. Small fields use short arguments; large units
-	use signed compact limbs. The caller must provide enough output space.
+	The unit must be integral. Small prime/exponent fields use short arguments;
+	every unit uses a control limb and at least one magnitude limb.
+	The caller must provide enough output space.
 	PadicPackedSize checks the full padic_ function before any limbs are written.
 */
 static void PackPadic(WORD *fun, PADIC_VALUE *in)
 {
 	WORD *t;
-	LONG v, N, small;
+	LONG v, N;
 	ULONG x;
 	WORD *arg;
 	WORD nnum, nabs, i;
 
-	if ( PadicPackedSize(in) < 0 ) PadicError(PADIC_SIZE);
-	v = (LONG)in->v;
-	N = (LONG)in->N;
+	if ( PadicPackedSize(in) < 0 ) {
+		PadicError(PADIC_SIZE);
+	}
+	v = (LONG)PadicVal(in);
+	N = (LONG)PadicPrec(in);
 
 	t = fun;
 	*t++ = PADICFUN;
@@ -890,7 +1135,9 @@ static void PackPadic(WORD *fun, PADIC_VALUE *in)
 		nnum = GetPadicInteger(PadicContext->p,arg);
 		arg += nnum;
 		*arg++ = 1;
-		for ( i = 1; i < nnum; i++ ) *arg++ = 0;
+		for ( i = 1; i < nnum; i++ ) {
+			*arg++ = 0;
+		}
 		*arg++ = 2*nnum+1;
 		*t++ = ARGHEAD + 2*nnum + 2;
 		*t++ = 0;
@@ -904,7 +1151,7 @@ static void PackPadic(WORD *fun, PADIC_VALUE *in)
 		compact -SNUMBER when it fits in WORD, otherwise as a two-word
 		long integer argument.
 	*/
-	for ( i = 0; i < (in->exact ? 1 : 2); i++ ) {
+	for ( i = 0; i < (PadicIsExact(in) ? 1 : 2); i++ ) {
 		LONG value = i == 0 ? v : N;
 		if ( value >= WORD_MIN_VALUE && value <= WORD_MAX_VALUE ) {
 			*t++ = -SNUMBER;
@@ -923,23 +1170,24 @@ static void PackPadic(WORD *fun, PADIC_VALUE *in)
 			*t++ = value < 0 ? -5 : 5;
 		}
 	}
-	if ( fmpz_fits_si(fmpq_numref(in->unit))
-	  && (small = (LONG)fmpz_get_si(fmpq_numref(in->unit)),
-	      small >= WORD_MIN_VALUE && small <= WORD_MAX_VALUE) ) {
-		*t++ = -SNUMBER;
-		*t++ = (WORD)small;
-	}
-	else {
-		// The signed limb count preserves negative exact units.
+	{
+		/* Pack the unit */
 		arg = t + ARGHEAD + 1 + PADICLIMBHEAD;
-		nnum = GetPadicInteger(fmpq_numref(in->unit),arg);
+		/* The shared integer extractor requires a nonzero magnitude. */
+		nnum = PadicUnitIsZero(in) ? 0 : GetPadicInteger(fmpq_numref(PadicUnit(in)),arg);
 		nabs = ABS(nnum);
+		if ( nabs == 0 ) {
+			nabs = 1;
+			arg[0] = 0;
+		}
 		t[0] = ARGHEAD + 1 + PADICLIMBHEAD + nabs + 3;
-		for ( i = 1; i < ARGHEAD; i++ ) t[i] = 0;
+		for ( i = 1; i < ARGHEAD; i++ ) {
+			t[i] = 0;
+		}
 		t[ARGHEAD] = t[0] - ARGHEAD;
-		t[ARGHEAD+1] = PADICLIMBS;
+		t[ARGHEAD+1] = LIMBS;
 		t[ARGHEAD+2] = PADICLIMBHEAD + nabs;
-		t[ARGHEAD+3] = nnum;
+		t[ARGHEAD+1+LIMBHEAD] = PadicReduction(in) | (nnum < 0 ? PADIC_NEGATIVE : 0);
 		t += *t;
 		t[-3] = 1;
 		t[-2] = 1;
@@ -965,8 +1213,10 @@ static void PackPadic(WORD *fun, PADIC_VALUE *in)
 static int PadicResult(WORD *out, PADIC_VALUE *value)
 {
 	// A retained ball must reach the sorter as a padic_ function, not a removed term.
-	if ( fmpq_is_zero(value->unit)
-	 && (value->exact || PadicSettings->discard) ) return(1);
+	if ( PadicIsExactZero(value)
+	 || (PadicSettings->discard && PadicIsZeroBall(value)) ) {
+		return(1);
+	}
 	PackPadic(out,value);
 	return(0);
 }
@@ -980,34 +1230,59 @@ int ConvertPadicLimbs32(int32_t *out, LONG capacity, const int32_t *in,
 	LONG n, count, size, i;
 	uint32_t high;
 	if ( (sourcebits != 16 && sourcebits != 32)
-	 || (targetbits != 16 && targetbits != 32) || in[0] != PADICLIMBS
-	 || in[2] == INT32_MIN || in[2] == 0 ) return(-1);
-	n = in[2] < 0 ? -(LONG)in[2] : in[2];
-	if ( in[1] < PADICLIMBHEAD+1 || n != (LONG)in[1]-PADICLIMBHEAD
-	 || in[1] > (sourcebits == 16 ? INT16_MAX : INT32_MAX) ) return(-1);
-	if ( sourcebits > targetbits && n > (INT16_MAX-PADICLIMBHEAD+1)/2 )
+	 || (targetbits != 16 && targetbits != 32) || in[0] != LIMBS
+	 || in[1] < PADICLIMBHEAD+1 ) {
+		return(-1);
+	}
+	/* This facade converts p-adic payloads, not arbitrary future LIMBS users. */
+	if ( (uint32_t)in[LIMBHEAD] & ~(PADIC_NEGATIVE|PADIC_STATE_MASK)
+	 || (in[LIMBHEAD] & PADIC_STATE_MASK) == PADIC_STATE_MASK ) {
+		return(-1);
+	}
+	n = (LONG)in[1]-PADICLIMBHEAD;
+	if ( in[1] < PADICLIMBHEAD+1
+	 || in[1] > (sourcebits == 16 ? INT16_MAX : INT32_MAX) ) {
+		return(-1);
+	}
+	if ( sourcebits > targetbits && n > (INT16_MAX-PADICLIMBHEAD+1)/2 ) {
 		return(-2);
+	}
 	high = (uint32_t)in[PADICLIMBHEAD+n-1];
-	if ( sourcebits == 16 ) high &= 0xffffU;
-	if ( high == 0 ) return(-1);
+	if ( sourcebits == 16 ) {
+		high &= 0xffffU;
+	}
+	if ( high == 0 && (n != 1 || (in[LIMBHEAD] & PADIC_NEGATIVE)) ) {
+		return(-1);
+	}
 	count = n;
-	if ( sourcebits < targetbits ) count = (n+1)/2;
-	else if ( sourcebits > targetbits ) count = 2*n-(high <= 0xffffU);
+	if ( sourcebits < targetbits ) {
+		count = (n+1)/2;
+	}
+	else if ( sourcebits > targetbits ) {
+		count = 2*n-(high <= 0xffffU);
+	}
 	size = PADICLIMBHEAD+count;
-	if ( size > capacity || size > (targetbits == 16 ? INT16_MAX : INT32_MAX) )
+	if ( size > capacity || size > (targetbits == 16 ? INT16_MAX : INT32_MAX) ) {
 		return(-2);
+	}
 	if ( out ) {
-		out[0] = PADICLIMBS; out[1] = (int32_t)size;
-		out[2] = (int32_t)(in[2] < 0 ? -count : count);
+		out[0] = LIMBS;
+		out[1] = (int32_t)size;
+		out[LIMBHEAD] = in[LIMBHEAD]; /* Never rechunk control into magnitude. */
 		for ( i = 0; i < count; i++ ) {
 			uint32_t limb;
 			if ( sourcebits < targetbits ) {
 				limb = (uint32_t)in[PADICLIMBHEAD+2*i] & 0xffffU;
-				if ( 2*i+1 < n ) limb |= ((uint32_t)in[PADICLIMBHEAD+2*i+1] & 0xffffU) << 16;
+				if ( 2*i+1 < n ) {
+					limb |= ((uint32_t)in[PADICLIMBHEAD+2*i+1] & 0xffffU) << 16;
+				}
 			}
-			else if ( sourcebits > targetbits )
+			else if ( sourcebits > targetbits ) {
 				limb = ((uint32_t)in[PADICLIMBHEAD+i/2] >> (16*(i%2))) & 0xffffU;
-			else limb = (uint32_t)in[PADICLIMBHEAD+i];
+			}
+			else {
+				limb = (uint32_t)in[PADICLIMBHEAD+i];
+			}
 			out[PADICLIMBHEAD+i] = (int32_t)limb;
 		}
 	}
@@ -1039,8 +1314,12 @@ static void FormRatToFmpq(fmpq_t result, UWORD *formrat, WORD ratsize)
 	num = formrat;
 	den = formrat + nnum;
 	/* Remove padding */
-	while ( nnum > 0 && num[nnum-1] == 0 ) nnum--;
-	while ( nden > 0 && den[nden-1] == 0 ) nden--;
+	while ( nnum > 0 && num[nnum-1] == 0 ) {
+		nnum--;
+	}
+	while ( nden > 0 && den[nden-1] == 0 ) {
+		nden--;
+	}
 
 	if ( nnum > 0 ) {
 		SetPadicInteger(fmpq_numref(result),num,sign*nnum);
@@ -1067,20 +1346,25 @@ static void FormRatToFmpq(fmpq_t result, UWORD *formrat, WORD ratsize)
 static void PadicCanonicalise(PADIC_VALUE *out)
 {
 	slong a, b, shift;
-	if ( fmpq_is_zero(out->unit) ) {
-		out->v = out->exact ? 0 : out->N;
+	if ( PadicIsNormalized(out) ) {
+		return;
+	}
+	if ( PadicUnitIsZero(out) ) {
+		PadicVal(out) = PadicIsExact(out) ? 0 : PadicPrec(out);
+		PadicReduction(out) = PADIC_REDUCED;
 		return;
 	}
 	// Denominator factors lower v; numerator factors raise it.
-	a = fmpz_remove(fmpq_numref(out->unit),fmpq_numref(out->unit),PadicContext->p);
+	a = fmpz_remove(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(out)),PadicContext->p);
 	// Stored units have denominator 1, which needs no factor removal.
 	// Checking if the denominator is 1 helps performance. 
-	b = fmpz_is_one(fmpq_denref(out->unit)) ? 0
-		: fmpz_remove(fmpq_denref(out->unit),fmpq_denref(out->unit),PadicContext->p);
+	b = PadicUnitIsInteger(out) ? 0
+		: fmpz_remove(fmpq_denref(PadicUnit(out)),fmpq_denref(PadicUnit(out)),PadicContext->p);
 	if ( a != b ) {
 		PadicSubExponent(&shift,a,b);
-		PadicAddExponent(&out->v,out->v,shift);
+		PadicAddExponent(&PadicVal(out),PadicVal(out),shift);
 	}
+	PadicReduction(out) = PADIC_NORMALIZED;
 }
 /*
  		#] PadicCanonicalise :
@@ -1095,8 +1379,10 @@ static void PadicCanonicalise(PADIC_VALUE *out)
 */
 static void PadicSetRational(PADIC_VALUE *out, const fmpq_t in)
 {
-	fmpq_set(out->unit,in);
-	out->v = out->N = 0; out->exact = 1;
+	fmpq_set(PadicUnit(out),in);
+	PadicVal(out) = PadicPrec(out) = 0; 
+	PadicExact(out) = 1;
+	PadicReduction(out) = PADIC_UNKNOWN;
 	PadicCanonicalise(out);
 }
 /*
@@ -1116,16 +1402,25 @@ static void PadicSetRational(PADIC_VALUE *out, const fmpq_t in)
 */
 static void PadicApplyCaps(PADIC_VALUE *out)
 {
-	slong bound;
+	slong bound, oldN = PadicPrec(out);
+	int oldexact = PadicIsExact(out);
 	if ( PadicSettings->has_absolute ) {
-		if ( out->exact || out->N > PadicSettings->absolute )
-			out->N = PadicSettings->absolute;
-		out->exact = 0;
+		if ( PadicIsExact(out) || PadicPrec(out) > PadicSettings->absolute ) {
+			PadicPrec(out) = PadicSettings->absolute;
+		}
+		PadicExact(out) = 0;
 	}
-	if ( PadicSettings->has_relative && !fmpq_is_zero(out->unit) ) {
-		PadicAddExponent(&bound,out->v,PadicSettings->relative);
-		if ( out->exact || out->N > bound ) out->N = bound;
-		out->exact = 0;
+	if ( PadicSettings->has_relative && !PadicUnitIsZero(out) ) {
+		PadicAddExponent(&bound,PadicVal(out),PadicSettings->relative);
+		if ( PadicIsExact(out) || PadicPrec(out) > bound ) {
+			PadicPrec(out) = bound;
+		}
+		PadicExact(out) = 0;
+	}
+	/* A proof for the old modulus/exact class does not cover changed fields. */
+	if ( (oldN != PadicPrec(out) || oldexact != PadicIsExact(out))
+	 && PadicIsReduced(out) ) {
+		PadicReduction(out) = PadicUnitIsZero(out) ? PADIC_UNKNOWN : PADIC_NORMALIZED;
 	}
 }
 /*
@@ -1150,115 +1445,115 @@ static inline void PadicReduceGeneral(PHEAD PADIC_VALUE *out, int caps)
 {
 	slong digits, width, top;
 	const fmpz *modulus;
-	if ( out->exact && fmpq_is_zero(out->unit) ) return;
-	if ( caps && out->exact && fmpz_is_one(fmpq_denref(out->unit)) ) {
+	if ( PadicIsExactZero(out) ) {
+		PadicReduction(out) = PADIC_REDUCED; 
+		return;
+	}
+	if ( caps && PadicIsExact(out) && PadicUnitIsInteger(out) ) {
 		// The sign consumes no digits in the exact-fit test.
-		fmpz_abs(pauxprime,fmpq_numref(out->unit));
+		fmpz_abs(pauxprime,fmpq_numref(PadicUnit(out)));
 		digits = fmpz_flog(pauxprime,PadicContext->p)+1;
 		// A relative-only context does not need the potentially huge v+d sum.
 		top = 0;
-		if ( PadicSettings->has_absolute ) PadicAddExponent(&top,out->v,digits);
+		if ( PadicSettings->has_absolute ) {
+			PadicAddExponent(&top,PadicVal(out),digits);
+		}
 		if ( (!PadicSettings->has_absolute || top <= PadicSettings->absolute)
-		 && (!PadicSettings->has_relative || digits <= PadicSettings->relative) ) return;
+		 && (!PadicSettings->has_relative || digits <= PadicSettings->relative) ) {
+			PadicReduction(out) = PADIC_REDUCED; 
+			return;
+		}
 	}
-	if ( caps ) PadicApplyCaps(out);
-	if ( out->exact ) return;
-	if ( fmpq_is_zero(out->unit) || out->v >= out->N ) {
-		fmpq_zero(out->unit); out->v = out->N;
+	if ( caps ) {
+		PadicApplyCaps(out);
+	}
+	if ( PadicIsExact(out) ) {
+		PadicReduction(out) = PadicUnitIsInteger(out)
+			? PADIC_REDUCED : PADIC_NORMALIZED;
 		return;
 	}
-	PadicSubExponent(&width,out->N,out->v);
+	if ( PadicUnitIsZero(out) || PadicVal(out) >= PadicPrec(out) ) {
+		fmpq_zero(PadicUnit(out)); 
+		PadicVal(out) = PadicPrec(out);
+		PadicReduction(out) = PADIC_REDUCED;
+		return;
+	}
+	PadicSubExponent(&width,PadicPrec(out),PadicVal(out));
 	/* No modulus allocation is needed for an already bounded positive unit. */
-	if ( fmpz_is_one(fmpq_denref(out->unit)) && fmpz_sgn(fmpq_numref(out->unit)) > 0
-	 && (ulong)width >= fmpz_bits(fmpq_numref(out->unit)) ) return;
+	if ( PadicUnitIsInteger(out) && fmpz_sgn(fmpq_numref(PadicUnit(out))) > 0
+	 && (ulong)width >= fmpz_bits(fmpq_numref(PadicUnit(out))) ) {
+		PadicReduction(out) = PADIC_REDUCED; 
+		return;
+	}
 	modulus = CachedPadicModulus(BHEAD width);
-	if ( !modulus ) PadicError(PADIC_SIZE);
-	if ( !fmpz_is_one(fmpq_denref(out->unit)) ) {
+	if ( !modulus ) {
+		PadicError(PADIC_SIZE);
+	}
+	if ( !PadicUnitIsInteger(out) ) {
 		// Normalization removed p factors, so the denominator is invertible.
-		if ( fmpz_cmp_ui(fmpq_denref(out->unit),WORD_MAX_VALUE) <= 0 ) {
-			ulong d = fmpz_get_ui(fmpq_denref(out->unit));
-			ulong r = fmpz_fdiv_ui(fmpq_numref(out->unit),d);
+		if ( fmpz_cmp_ui(fmpq_denref(PadicUnit(out)),WORD_MAX_VALUE) <= 0 ) {
+			ulong d = fmpz_get_ui(fmpq_denref(PadicUnit(out)));
+			ulong r = fmpz_fdiv_ui(fmpq_numref(PadicUnit(out)),d);
 			/* Canonicalisation made d coprime to p, hence to modulus.
 			   Choose c so numerator+c*modulus is exactly divisible by d.
 			   The final existing modulus handles both signs and arbitrary size. */
 			ulong c = r ? d-n_mulmod2(r,n_invmod(fmpz_fdiv_ui(modulus,d),d),d) : 0;
-			fmpz_addmul_ui(fmpq_numref(out->unit),modulus,c);
-			fmpz_divexact_ui(fmpq_numref(out->unit),fmpq_numref(out->unit),d);
+			fmpz_addmul_ui(fmpq_numref(PadicUnit(out)),modulus,c);
+			fmpz_divexact_ui(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(out)),d);
 		}
 		else {
-			fmpz_invmod(pauxprime,fmpq_denref(out->unit),modulus);
-			fmpz_mul(fmpq_numref(out->unit),fmpq_numref(out->unit),pauxprime);
+			fmpz_invmod(pauxprime,fmpq_denref(PadicUnit(out)),modulus);
+			fmpz_mul(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(out)),pauxprime);
 		}
-		fmpz_one(fmpq_denref(out->unit));
+		fmpz_one(fmpq_denref(PadicUnit(out)));
 	}
-	fmpz_mod(fmpq_numref(out->unit),fmpq_numref(out->unit),modulus);
+	fmpz_mod(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(out)),modulus);
 	/* The normalized numerator and denominator are coprime to p. Taking
 	   the residue preserves this, so only a zero result needs its v set. */
-	if ( fmpq_is_zero(out->unit) ) out->v = out->N;
+	if ( PadicUnitIsZero(out) ) {
+		PadicVal(out) = PadicPrec(out);
+	}
+	PadicReduction(out) = PADIC_REDUCED;
 }
 /*
  		#] PadicReduceGeneral :
- 		#[ PadicReduce :
+ 		#[ PadicFastReductionPrime :
 
-	Reduces exact or finite scratch value out using the active prime.
-	With caps zero, stored precision and exactness are preserved. With caps
-	nonzero, a new result uses the active fit/cap rules. The unit may be rational.
-	The context must be active; stored inputs must have passed the prime check.
-
-	A positive finite integer unit below p^(N-v) and not divisible by p is
-	already reduced. For a new result, coprimality first proves that v will not
-	change; caps can then be applied before checking the reduced range.
-	Bounds on p^(N-v) often avoid constructing the modulus. Exact values,
-	rational units, large primes and inconclusive checks use general reduction.
-	Zero retention or removal remains the caller's decision.
-
-	Exponent overflow or an exceeded temporary storage bound emits the
-	corresponding diagnostic and terminates the run. The caller can use out
-	directly when this function returns, including during rational reconstruction.
+	Returns the WORD-sized active prime when a positive integral unit can use
+	the cheap reduction proofs, otherwise zero. Exactness is checked by callers.
 */
-static inline void PadicReduce(PHEAD PADIC_VALUE *out, int caps)
+static inline ulong PadicFastReductionPrime(const PADIC_VALUE *value)
 {
-	const fmpz *unit = fmpq_numref(out->unit);
-	ulong p, k, bits, pbits, base, delta, lower, shift, top;
-	slong N = out->N, v = out->v;
-	int inrange, canonical = 0;
-	if ( out->exact || (!caps && (N <= v || (ulong)N-(ulong)v
-		> (ulong)(FLINT_BITS == 64 ? INT64_MAX : INT32_MAX)))
-	 || !fmpz_is_one(fmpq_denref(out->unit)) )
-		goto Reduce;
-#if defined(COEFF_IS_MPZ) && !defined(WINDOWS) && FLINT_BITS > BITSINWORD
+	const fmpz *unit = fmpq_numref(PadicUnit(value));
+	if ( !PadicUnitIsInteger(value) ) {
+		return(0);
+	}
+#if defined(COEFF_IS_MPZ) && !defined(WINDOWS)
 	/* FLINT stores small values directly; only large units need a sign query. */
 	if ( (COEFF_IS_MPZ(*unit) ? fmpz_sgn(unit) : *unit) <= 0
-	 || COEFF_IS_MPZ(*PadicContext->p) || (ulong)*PadicContext->p > (ulong)WORD_MAX_VALUE )
-		goto Reduce;
-	p = (ulong)*PadicContext->p;
-#else
-	if ( fmpz_sgn(unit) <= 0 || fmpz_cmp_ui(PadicContext->p,WORD_MAX_VALUE) > 0 )
-		goto Reduce;
-	p = fmpz_get_ui(PadicContext->p);
-#endif
-	if ( caps ) {
-		ulong residue;
-		/* Cancellation can raise v. Apply caps here only when v is final. */
-#if defined(COEFF_IS_MPZ) && !defined(WINDOWS) && FLINT_BITS > BITSINWORD
-		/* A small FLINT integer stores its positive value directly. */
-		residue = !COEFF_IS_MPZ(*unit) ? (ulong)*unit % p : fmpz_fdiv_ui(unit,p);
-#else
-		residue = fmpz_fdiv_ui(unit,p);
-#endif
-		if ( residue == 0 ) goto Reduce;
-		canonical = 1;
-		PadicApplyCaps(out);
-		caps = 0; // A later fallback must not apply the caps again.
-		N = out->N;
-		if ( N <= v ) {
-			fmpq_zero(out->unit); out->v = N;
-			return;
-		}
-		if ( (ulong)N-(ulong)v > (ulong)(FLINT_BITS == 64 ? INT64_MAX : INT32_MAX) )
-			goto Reduce;
+	 || COEFF_IS_MPZ(*PadicContext->p) || (ulong)*PadicContext->p > (ulong)WORD_MAX_VALUE ) {
+		return(0);
 	}
-	k = (ulong)N-(ulong)v;
+	return((ulong)*PadicContext->p);
+#else
+	if ( fmpz_sgn(unit) <= 0 || fmpz_cmp_ui(PadicContext->p,WORD_MAX_VALUE) > 0 ) {
+		return(0);
+	}
+	return(fmpz_get_ui(PadicContext->p));
+#endif
+}
+/*
+ 		#] PadicFastReductionPrime :
+ 		#[ PadicUnitInRange :
+
+	Proves 0 < unit < p^width without constructing p^width. The caller supplies
+	a positive integer unit, a WORD-sized prime and a positive checked width.
+	An inconclusive bound returns zero; it does not change the unit.
+*/
+static inline int PadicUnitInRange(const fmpz *unit, ulong p, ulong k)
+{
+	ulong bits, pbits, base, delta, lower, shift, top;
+	int inrange;
 	bits = fmpz_bits(unit);
 	pbits = FLINT_BIT_COUNT(p)-1;
 	/* Compare the unit's bit length with the bound p^k >= 2^(k*pbits). */
@@ -1272,7 +1567,9 @@ static inline void PadicReduce(PHEAD PADIC_VALUE *out, int caps)
 			lower = base-k*delta;
 			shift = pbits*(k-1);
 			top = shift+FLINT_BIT_COUNT(lower);
-			if ( bits < top ) inrange = 1;
+			if ( bits < top ) {
+				inrange = 1;
+			}
 			else if ( bits == top ) {
 				fmpz_t high;
 				/* Equal bit lengths require comparing the leading bits. */
@@ -1283,10 +1580,120 @@ static inline void PadicReduce(PHEAD PADIC_VALUE *out, int caps)
 			}
 		}
 	}
-	if ( inrange && (canonical || fmpz_fdiv_ui(unit,p) != 0) ) return;
+	return(inrange);
+}
+/*
+ 		#] PadicUnitInRange :
+ 		#[ PadicReduceStored :
+
+	Preserves stored precision and exactness. Known reduction returns before
+	any numerical proof; other values use the existing cheap proofs/fallback.
+*/
+static inline void PadicReduceStored(PHEAD PADIC_VALUE *out)
+{
+	const fmpz *unit = fmpq_numref(PadicUnit(out));
+	ulong p;
+	if ( PadicIsReduced(out) ) {
+		return;
+	}
+	if ( PadicIsExact(out) || PadicPrec(out) <= PadicVal(out)
+	 || (ulong)PadicPrec(out)-(ulong)PadicVal(out) > (ulong)INT64_MAX ) {
+		goto Reduce;
+	}
+	p = PadicFastReductionPrime(out);
+	if ( p && PadicUnitInRange(unit,p,(ulong)PadicPrec(out)-(ulong)PadicVal(out))
+	 && (PadicIsNormalized(out) || fmpz_fdiv_ui(unit,p) != 0) ) {
+		PadicReduction(out) = PADIC_REDUCED;
+		return;
+	}
 Reduce:
-	if ( !canonical ) PadicCanonicalise(out);
-	PadicReduceGeneral(BHEAD out,caps);
+	if ( !PadicIsNormalized(out) ) {
+		PadicCanonicalise(out);
+	}
+	PadicReduceGeneral(BHEAD out,0);
+}
+/*
+ 		#] PadicReduceStored :
+ 		#[ PadicReduceResult :
+
+	Applies active result caps exactly once. The general new-result fallback
+	owns exact-fit decisions and normalization when the cheap proof declines.
+*/
+static inline void PadicReduceResult(PHEAD PADIC_VALUE *out)
+{
+	const fmpz *unit = fmpq_numref(PadicUnit(out));
+	ulong p;
+	if ( PadicIsReduced(out) && !PadicIsExact(out) ) {
+		PadicApplyCaps(out);
+		PadicReduceStored(BHEAD out);
+		return;
+	}
+	if ( PadicIsExact(out) ) {
+		goto NewResult;
+	}
+	p = PadicFastReductionPrime(out);
+	if ( !p ) {
+		goto NewResult;
+	}
+	if ( !PadicIsNormalized(out) ) {
+		ulong residue;
+#if defined(COEFF_IS_MPZ) && !defined(WINDOWS)
+		/* A small FLINT integer stores its positive value directly. */
+		residue = !COEFF_IS_MPZ(*unit) ? (ulong)*unit % p : fmpz_fdiv_ui(unit,p);
+#else
+		residue = fmpz_fdiv_ui(unit,p);
+#endif
+		if ( residue == 0 ) {
+			goto NewResult;
+		}
+		PadicReduction(out) = PADIC_NORMALIZED;
+	}
+	PadicApplyCaps(out);
+	if ( PadicPrec(out) <= PadicVal(out) ) {
+		fmpq_zero(PadicUnit(out));
+		PadicVal(out) = PadicPrec(out);
+		PadicReduction(out) = PADIC_REDUCED;
+		return;
+	}
+	if ( (ulong)PadicPrec(out)-(ulong)PadicVal(out) <= (ulong)INT64_MAX
+	 && PadicUnitInRange(unit,p,(ulong)PadicPrec(out)-(ulong)PadicVal(out)) ) {
+		PadicReduction(out) = PADIC_REDUCED;
+		return;
+	}
+	/* Normalization is known and the caps above have already been applied. */
+	PadicReduceGeneral(BHEAD out,0);
+	return;
+NewResult:
+	if ( !PadicIsNormalized(out) ) {
+		PadicCanonicalise(out);
+	}
+	PadicReduceGeneral(BHEAD out,1);
+}
+/*
+ 		#] PadicReduceResult :
+ 		#[ PadicReduce :
+
+	Reduces exact or finite scratch value out using the active prime. With caps
+	zero, stored precision and exactness are preserved; otherwise the active
+	fit/cap rules apply. The unit may be rational. The context must be active;
+	stored inputs must have passed the prime check.
+
+	Dispatches once between stored values and new results, so neither simple
+	path carries a cap flag. Exact values, rational units, large primes and
+	inconclusive bounds retain general reduction. A successful return leaves
+	out ready for use; zero retention or removal remains the caller's decision.
+
+	Exponent overflow or an exceeded temporary storage bound emits the
+	corresponding diagnostic and terminates the run.
+*/
+static inline void PadicReduce(PHEAD PADIC_VALUE *out, int caps)
+{
+	if ( caps ) {
+		PadicReduceResult(BHEAD out);
+	}
+	else {
+		PadicReduceStored(BHEAD out);
+	}
 }
 /*
  		#] PadicReduce :
@@ -1309,48 +1716,69 @@ static void PadicAdd(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x, const PADIC_V
 	const PADIC_VALUE *low = x, *high = y;
 	slong gap, limit, digits;
 	const fmpz *power;
-	if ( x->exact && fmpq_is_zero(x->unit) ) {
-		PadicCopy(out,y); PadicReduce(BHEAD out,1); return;
+	if ( PadicIsExactZero(x) ) {
+		PadicCopy(out,y); 
+		PadicReduce(BHEAD out,1); 
+		return;
 	}
-	if ( y->exact && fmpq_is_zero(y->unit) ) {
-		PadicCopy(out,x); PadicReduce(BHEAD out,1); return;
+	if ( PadicIsExactZero(y) ) {
+		PadicCopy(out,x); 
+		PadicReduce(BHEAD out,1); 
+		return;
 	}
-	if ( low->v > high->v ) { low = y; high = x; }
-	out->v = low->v; 
-	out->exact = x->exact && y->exact;
-	out->N = x->exact ? y->N : (y->exact ? x->N : FLINT_MIN(x->N,y->N));
-	PadicSubExponent(&gap,high->v,low->v);
+	if ( PadicVal(low) > PadicVal(high) ) { 
+		low = y; 
+		high = x; 
+	}
+	PadicVal(out) = PadicVal(low);
+	PadicExact(out) = PadicIsExact(x) && PadicIsExact(y);
+	PadicPrec(out) = PadicIsExact(x) ? PadicPrec(y)
+		: (PadicIsExact(y) ? PadicPrec(x) : FLINT_MIN(PadicPrec(x),PadicPrec(y)));
+	PadicReduction(out) = PADIC_UNKNOWN; /* Alignment/addition can cancel p digits. */
+	PadicSubExponent(&gap,PadicVal(high),PadicVal(low));
 	/* With unequal valuations the lower nonzero unit cannot cancel. Cap before
 	   shifting a distant high unit, avoiding huge exact powers just to fail fit. */
-	if ( !out->exact && gap && high->v >= out->N ) {
-		fmpq_set(out->unit,low->unit);
-		PadicReduce(BHEAD out,1); return;
+	if ( !PadicIsExact(out) && gap && PadicVal(high) >= PadicPrec(out) ) {
+		fmpq_set(PadicUnit(out),PadicUnit(low));
+		PadicReduce(BHEAD out,1); 
+		return;
 	}
-	if ( gap && !fmpq_is_zero(low->unit) ) {
-		fmpq_set(out->unit,low->unit);
+	if ( gap && !PadicUnitIsZero(low) ) {
+		fmpq_set(PadicUnit(out),PadicUnit(low));
 		PadicApplyCaps(out);
-		if ( out->N <= low->v ) { PadicReduce(BHEAD out,0); return; }
-		PadicSubExponent(&limit,out->N,low->v);
-		if ( !x->exact || !y->exact ) {
-			if ( gap >= limit ) { PadicReduce(BHEAD out,0); return; }
+		if ( PadicPrec(out) <= PadicVal(low) ) { 
+			PadicReduce(BHEAD out,0); 
+			return; 
+		}
+		PadicSubExponent(&limit,PadicPrec(out),PadicVal(low));
+		if ( !PadicIsExact(x) || !PadicIsExact(y) ) {
+			if ( gap >= limit ) { 
+				PadicReduce(BHEAD out,0); 
+				return; 
+			}
 		}
 		else {
 			/* Cross-denominator bit counts bound the lower unit's magnitude.
 			   If it could nearly cancel the shifted unit, compute the exact sum
 			   before testing fit (for example 342-343 is exact -1 at A2). */
-			digits = (slong)(fmpz_bits(fmpq_numref(low->unit))
-				+fmpz_bits(fmpq_denref(high->unit)));
-			if ( gap > limit && gap > digits ) { PadicReduce(BHEAD out,0); return; }
-			out->exact = 1;
+			digits = (slong)(fmpz_bits(fmpq_numref(PadicUnit(low)))
+				+fmpz_bits(fmpq_denref(PadicUnit(high))));
+			if ( gap > limit && gap > digits ) { 
+				PadicReduce(BHEAD out,0); 
+				return; 
+			}
+			PadicExact(out) = 1;
 		}
 	}
-	fmpq_set(out->unit,high->unit);
-	if ( gap && !fmpq_is_zero(high->unit) ) {
+	fmpq_set(PadicUnit(out),PadicUnit(high));
+	if ( gap && !PadicUnitIsZero(high) ) {
 		power = CachedPadicModulus(BHEAD gap);
-		if ( !power ) PadicError(PADIC_SIZE);
-		fmpz_mul(fmpq_numref(out->unit),fmpq_numref(out->unit),power);
+		if ( !power ) {
+			PadicError(PADIC_SIZE);
+		}
+		fmpz_mul(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(out)),power);
 	}
-	fmpq_add(out->unit,out->unit,low->unit);
+	fmpq_add(PadicUnit(out),PadicUnit(out),PadicUnit(low));
 	PadicReduce(BHEAD out,1);
 }
 /*
@@ -1371,23 +1799,29 @@ static void PadicMul(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x,
 	const PADIC_VALUE *y)
 {
 	slong other;
-	out->exact = x->exact && y->exact;
-	out->N = 0;
-	if ( (x->exact && fmpq_is_zero(x->unit))
-	 || (y->exact && fmpq_is_zero(y->unit)) ) {
-		fmpq_zero(out->unit); 
-		out->exact = 1; 
-		out->v = 0;
+	PadicExact(out) = PadicIsExact(x) && PadicIsExact(y);
+	PadicPrec(out) = 0;
+	PadicReduction(out) = PadicIsNormalized(x) && PadicIsNormalized(y)
+		? PADIC_NORMALIZED : PADIC_UNKNOWN;
+	if ( PadicIsExactZero(x) || PadicIsExactZero(y) ) {
+		fmpq_zero(PadicUnit(out));
+		PadicExact(out) = 1;
+		PadicVal(out) = 0;
+		PadicReduction(out) = PADIC_REDUCED;
 		return;
 	}
-	PadicAddExponent(&out->v,x->v,y->v);
+	PadicAddExponent(&PadicVal(out),PadicVal(x),PadicVal(y));
 	// Only finite operands contribute a bound on the unknown digits.
-	if ( !x->exact ) PadicAddExponent(&out->N,x->N,y->v);
-	if ( !y->exact ) {
-		PadicAddExponent(&other,y->N,x->v);
-		if ( x->exact || other < out->N ) out->N = other;
+	if ( !PadicIsExact(x) ) {
+		PadicAddExponent(&PadicPrec(out),PadicPrec(x),PadicVal(y));
 	}
-	fmpq_mul(out->unit,x->unit,y->unit);
+	if ( !PadicIsExact(y) ) {
+		PadicAddExponent(&other,PadicPrec(y),PadicVal(x));
+		if ( PadicIsExact(x) || other < PadicPrec(out) ) {
+			PadicPrec(out) = other;
+		}
+	}
+	fmpq_mul(PadicUnit(out),PadicUnit(x),PadicUnit(y));
 	PadicReduce(BHEAD out,1);
 }
 /*
@@ -1411,120 +1845,74 @@ static void PadicDiv(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x,
 	const PADIC_VALUE *y)
 {
 	slong bound, other;
-	if ( fmpq_is_zero(y->unit) )
-		PadicError(y->exact ? PADIC_DIVZERO : PADIC_UNCERTAIN);
-	out->exact = x->exact && y->exact;
-	out->N = 0;
-	if ( x->exact && fmpq_is_zero(x->unit) ) {
-		fmpq_zero(out->unit); 
-		out->exact = 1; 
-		out->v = 0;
+	if ( PadicUnitIsZero(y) ) {
+		PadicError(PadicIsExact(y) ? PADIC_DIVZERO : PADIC_UNCERTAIN);
+	}
+	PadicExact(out) = PadicIsExact(x) && PadicIsExact(y);
+	PadicPrec(out) = 0;
+	PadicReduction(out) = PadicIsNormalized(x) && PadicIsNormalized(y)
+		? PADIC_NORMALIZED : PADIC_UNKNOWN;
+	if ( PadicIsExactZero(x) ) {
+		fmpq_zero(PadicUnit(out));
+		PadicExact(out) = 1;
+		PadicVal(out) = 0;
+		PadicReduction(out) = PADIC_REDUCED;
 		return;
 	}
-	PadicSubExponent(&out->v,x->v,y->v);
+	PadicSubExponent(&PadicVal(out),PadicVal(x),PadicVal(y));
 	// Only finite operands contribute a bound on the unknown digits.
-	if ( !x->exact ) PadicSubExponent(&out->N,x->N,y->v);
-	if ( !y->exact ) {
-		PadicSubExponent(&other,y->N,y->v);
-		PadicSubExponent(&bound,x->v,y->v);
-		PadicAddExponent(&other,other,bound);
-		if ( x->exact || other < out->N ) out->N = other;
+	if ( !PadicIsExact(x) ) {
+		PadicSubExponent(&PadicPrec(out),PadicPrec(x),PadicVal(y));
 	}
-	fmpq_div(out->unit,x->unit,y->unit);
+	if ( !PadicIsExact(y) ) {
+		PadicSubExponent(&other,PadicPrec(y),PadicVal(y));
+		PadicSubExponent(&bound,PadicVal(x),PadicVal(y));
+		PadicAddExponent(&other,other,bound);
+		if ( PadicIsExact(x) || other < PadicPrec(out) ) {
+			PadicPrec(out) = other;
+		}
+	}
+	fmpq_div(PadicUnit(out),PadicUnit(x),PadicUnit(y));
 	PadicReduce(BHEAD out,1);
 }
 /*
  		#] PadicDiv :
- 		#[ PadicPackedUnitReduced :
+ 		#[ IsReducedPadic :
 
-	Proves that positive packed limbs represent a unit below p^k and coprime
-	to p. The caller supplies a WORD-sized prime and k=N-v for WORD-sized N,v.
-	ULONG has twice the limb width on the supported layouts, so bit bounds,
-	shifts and the remainder recurrence fit without importing a FLINT integer.
-	A failed or inconclusive proof returns 0; it never changes the input.
+	Reads full reduction from a validated padic_ without proving it again.
+	Returns the unit argument and the function's argument count for zero
+	policy and copying. Ordinary numeric units carry no reduction assertion.
+	fun must have passed TestPadic or have been produced by PackPadic.
 */
-static int PadicPackedUnitReduced(const UWORD *limbs, WORD count, ULONG p, ULONG k)
+static int IsReducedPadic(const WORD *fun, const WORD **unit, int *nargs)
 {
-#if BITSINLONG == 2*BITSINWORD && FLINT_BITS >= BITSINLONG
-	ULONG bits, pbits, base, delta, lower, shift, top, rem = 0;
-	LONG i, offset;
-	int inrange;
-	bits = (ULONG)(count-1)*BITSINWORD+FLINT_BIT_COUNT(limbs[count-1]);
-	pbits = FLINT_BIT_COUNT(p)-1;
-	/* Here k <= UWORD_MAX and pbits < BITSINWORD, so the product fits. */
-	inrange = k >= bits || k*pbits >= bits;
-	if ( !inrange ) {
-		/* Bernoulli's bound near a power of two avoids constructing p^k. */
-		pbits = FLINT_BIT_COUNT(p-1);
-		base = (ULONG)1 << pbits;
-		delta = base-p;
-		if ( delta == 0 || k <= (base-1)/delta ) {
-			lower = base-k*delta;
-			shift = pbits*(k-1);
-			top = shift+FLINT_BIT_COUNT(lower);
-			if ( bits < top ) inrange = 1;
-			else if ( bits == top ) {
-				i = (LONG)(shift/BITSINWORD); offset = (LONG)(shift%BITSINWORD);
-				top = (ULONG)limbs[i] >> offset;
-				if ( offset && i+1 < count )
-					top |= (ULONG)limbs[i+1] << (BITSINWORD-offset);
-				inrange = top < lower;
-			}
-		}
+	const WORD *arg = fun+FUNHEAD, *stop = fun+fun[1];
+	*nargs = 0;
+	do {
+		*unit = arg;
+		(*nargs)++;
+		NEXTARG(arg);
+	} while ( arg < stop );
+	arg = *unit;
+	if ( arg[0] < 0 || arg[ARGHEAD] == ABS(arg[arg[0]-1])+1 ) {
+		return(0);
 	}
-	if ( !inrange ) return(0);
-	/* rem < p <= WORD_MAX_VALUE leaves room for the next unsigned limb. */
-	for ( i = count-1; i >= 0; i-- ) rem = ((rem << BITSINWORD)+limbs[i]) % p;
-	return(rem != 0);
-#else
-	(void)limbs; (void)count; (void)p; (void)k;
-	return(0);
-#endif
+	return((arg[ARGHEAD+1+LIMBHEAD] & PADIC_STATE_MASK) == PADIC_REDUCED);
 }
 /*
- 		#] PadicPackedUnitReduced :
- 		#[ PadicPackedFiniteReduced :
+ 		#] IsReducedPadic :
+ 		#[ UnitIsZeroPadic :
 
-	Recognizes only finite native carriers whose positive unit and headers
-	already have the encoding PackPadic would produce. A successful proof lets
-	ReducePadic copy the value without decoding it. All other states, encodings,
-	size limits or inconclusive bounds use the existing reduction/packing path.
-	fun must be structurally valid; the caller still owns the active-prime check.
+	Tests the validated native unit argument returned by IsReducedPadic.
+	A zero magnitude has exactly one zero limb.
 */
-static int PadicPackedFiniteReduced(const WORD *fun)
+static int UnitIsZeroPadic(const WORD *unit)
 {
-	const WORD *arg = fun+FUNHEAD;
-	const UWORD *limbs;
-	UWORD small;
-	WORD count;
-	LONG i;
-	ULONG p, k;
-	if ( fun[1] < FUNHEAD+8
-	 || (ULONG)fun[1]+4 > (ULONG)(AM.MaxTer/(LONG)sizeof(WORD)) ) return(0);
-	/* These fixed fields also exclude the exact three-argument encoding. */
-	if ( arg[0] != -SNUMBER || arg[1] <= 1
-	 || arg[2] != -SNUMBER || arg[4] != -SNUMBER || arg[5] <= arg[3] ) return(0);
-	p = (ULONG)arg[1]; k = (ULONG)arg[5]-(ULONG)arg[3];
-	arg += 6;
-	if ( arg[0] == -SNUMBER ) {
-		if ( fun[1] != FUNHEAD+8 || arg[1] <= 0 ) return(0);
-		small = (UWORD)arg[1]; limbs = &small; count = 1;
-	}
-	else {
-		if ( fun[1] < FUNHEAD+6+ARGHEAD+PADICLIMBHEAD+5
-		 || arg[0] != fun[1]-FUNHEAD-6 || arg[ARGHEAD] != arg[0]-ARGHEAD
-		 || !TestPadicLimbTerm(arg+ARGHEAD) ) return(0);
-		for ( i = 1; i < ARGHEAD; i++ ) if ( arg[i] != 0 ) return(0);
-		count = arg[ARGHEAD+PADICLIMBHEAD];
-		if ( count <= 0 ) return(0);
-		limbs = (const UWORD *)(arg+ARGHEAD+1+PADICLIMBHEAD);
-		/* A compact value fitting a positive WORD must be repacked as SNUMBER. */
-		if ( count == 1 && limbs[0] <= (UWORD)WORD_MAX_VALUE ) return(0);
-	}
-	return(PadicPackedUnitReduced(limbs,count,p,k));
+	return(unit[ARGHEAD+2] == PADICLIMBHEAD+1
+	 && unit[ARGHEAD+1+PADICLIMBHEAD] == 0);
 }
 /*
- 		#] PadicPackedFiniteReduced :
+ 		#] UnitIsZeroPadic :
  		#[ ReducePadic :
 
 	Reduces one validated padic_ function and packs the result into out.
@@ -1538,14 +1926,17 @@ static int PadicPackedFiniteReduced(const WORD *fun)
 */
 int ReducePadic(PHEAD WORD *out, WORD *fun)
 {
-	if ( PadicPackedFiniteReduced(fun) ) {
-		WORD *t = out, *arg = fun+FUNHEAD;
-		LONG count = fun[1]-FUNHEAD;
+	const WORD *unit;
+	int nargs;
+	if ( IsReducedPadic(fun,&unit,&nargs) ) {
 		CheckPadicPrime(fun);
-		/* Rebuild the function header just as PackPadic does. The canonical
-		   arguments need only a copy; distinct buffers and out==fun are safe. */
-		*t++ = PADICFUN; *t++ = fun[1]; FILLFUN(t);
-		NCOPY(t,arg,count);
+		if ( UnitIsZeroPadic(unit)
+		 && (nargs == 3 || PadicSettings->discard) ) {
+			return(1);
+		}
+		/* Normalize may reuse the input's type word; retain its flags. */
+		memmove(out,fun,(size_t)fun[1]*sizeof(WORD));
+		out[0] = PADICFUN;
 		return(0);
 	}
 	UnpackPadic(paux1,fun);
@@ -1590,57 +1981,75 @@ static int AddRatToPadic(PHEAD WORD *outfun, WORD *infun, UWORD *formrat, WORD n
 static int PadicFiniteSmallScale(PHEAD PADIC_VALUE *out,
 	const PADIC_VALUE *in, const fmpq_t q)
 {
-	const slong hi = FLINT_BITS == 64 ? INT64_MAX : INT32_MAX;
+	const slong hi = INT64_MAX;
 	slong signed_a, width;
 	ulong a, d, p, r, c, unsigned_width;
 	const fmpz *modulus;
-	if ( in->exact || in->v >= in->N || fmpz_sgn(fmpq_numref(in->unit)) <= 0
-	 || !fmpz_is_one(fmpq_denref(in->unit)) ) return(0);
+	if ( PadicIsExact(in) || PadicVal(in) >= PadicPrec(in)
+	 || fmpz_sgn(fmpq_numref(PadicUnit(in))) <= 0
+	 || !PadicUnitIsInteger(in) ) {
+		return(0);
+	}
 	/* The initial PadicReduce(in,0) established 0 < u < p^(N-v) and p does
 	   not divide u. A canonical p-unit fraction cannot change its valuation. */
 	if ( fmpq_is_zero(q) || fmpz_cmp_ui(PadicContext->p,WORD_MAX_VALUE) > 0
 	 || fmpz_cmp_si(fmpq_numref(q),-WORD_MAX_VALUE) < 0
 	 || fmpz_cmp_ui(fmpq_numref(q),WORD_MAX_VALUE) > 0
 	 || fmpz_cmp_ui(fmpq_denref(q),2) < 0
-	 || fmpz_cmp_ui(fmpq_denref(q),WORD_MAX_VALUE) > 0 ) return(0);
+	 || fmpz_cmp_ui(fmpq_denref(q),WORD_MAX_VALUE) > 0 ) {
+		return(0);
+	}
 	signed_a = fmpz_get_si(fmpq_numref(q));
 	a = signed_a < 0 ? (ulong)(-signed_a) : (ulong)signed_a;
 	d = fmpz_get_ui(fmpq_denref(q));
 	p = fmpz_get_ui(PadicContext->p);
-	if ( a % p == 0 || d % p == 0 ) return(0);
-	unsigned_width = (ulong)in->N-(ulong)in->v;
-	if ( unsigned_width > (ulong)hi ) return(0);
+	if ( a % p == 0 || d % p == 0 ) {
+		return(0);
+	}
+	unsigned_width = (ulong)PadicPrec(in)-(ulong)PadicVal(in);
+	if ( unsigned_width > (ulong)hi ) {
+		return(0);
+	}
 	width = (slong)unsigned_width;
 	/* Preserve mandatory v+R range checks even if the stored bound is below
 	   the relative cap. Overflow or changed caps must use the existing path. */
-	if ( (PadicSettings->has_absolute && in->N > PadicSettings->absolute)
-	 || (PadicSettings->has_relative && (in->v > hi-PadicSettings->relative
-		|| unsigned_width > (ulong)PadicSettings->relative)) ) return(0);
+	if ( (PadicSettings->has_absolute && PadicPrec(in) > PadicSettings->absolute)
+	 || (PadicSettings->has_relative && (PadicVal(in) > hi-PadicSettings->relative
+		|| unsigned_width > (ulong)PadicSettings->relative)) ) {
+		return(0);
+	}
 	/* If d divides u, legacy rational cancellation can remove the denominator
 	   and avoid allocating a modulus. Reuse an existing power in that case;
 	   otherwise decline before any allocation. If d does not divide u, the
 	   reduced denominator is >1 because gcd(a,d)=1, so legacy reduction must
 	   request this same checked power. No new size failure is introduced. */
 	if ( PadicAux->modulus_exponent != width
-	 && fmpz_fdiv_ui(fmpq_numref(in->unit),d) == 0 ) {
+	 && fmpz_fdiv_ui(fmpq_numref(PadicUnit(in)),d) == 0 ) {
 		return(0);
 	}
 	modulus = CachedPadicModulus(BHEAD width);
-	if ( !modulus ) return(0);
-	out->v = in->v; out->N = in->N; out->exact = 0;
-	fmpz_mul_si(fmpq_numref(out->unit),fmpq_numref(in->unit),signed_a);
+	if ( !modulus ) {
+		return(0);
+	}
+	PadicVal(out) = PadicVal(in);
+	PadicPrec(out) = PadicPrec(in);
+	PadicExact(out) = 0;
+	fmpz_mul_si(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(in)),signed_a);
 	/* gcd(d,p)=1 makes M=p^width invertible modulo d. Choose c in [0,d)
 	   with n+c*M divisible by d, obtaining the same residue as n/d modulo M
 	   without preparing another PADIC_VALUE or a general rational product. */
-	r = fmpz_fdiv_ui(fmpq_numref(out->unit),d);
+	r = fmpz_fdiv_ui(fmpq_numref(PadicUnit(out)),d);
 	c = r ? d-n_mulmod2(r,n_invmod(fmpz_fdiv_ui(modulus,d),d),d) : 0;
-	fmpz_addmul_ui(fmpq_numref(out->unit),modulus,c);
-	fmpz_divexact_ui(fmpq_numref(out->unit),fmpq_numref(out->unit),d);
-	fmpz_one(fmpq_denref(out->unit));
-	fmpz_mod(fmpq_numref(out->unit),fmpq_numref(out->unit),modulus);
+	fmpz_addmul_ui(fmpq_numref(PadicUnit(out)),modulus,c);
+	fmpz_divexact_ui(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(out)),d);
+	fmpz_one(fmpq_denref(PadicUnit(out)));
+	fmpz_mod(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(out)),modulus);
 	/* In fact p does not divide a*u/d, so this residue cannot vanish.
 	   Retaining the normal finite-zero convention is harmless defensively. */
-	if ( fmpq_is_zero(out->unit) ) out->v = out->N;
+	if ( PadicUnitIsZero(out) ) {
+		PadicVal(out) = PadicPrec(out);
+	}
+	PadicReduction(out) = PADIC_REDUCED;
 	return(1);
 }
 /*
@@ -1664,8 +2073,9 @@ int MulRatToPadic(PHEAD WORD *outfun, WORD *infun, UWORD *formrat, WORD nrat)
 	UnpackPadic(paux1,infun);
 	PadicReduce(BHEAD paux1,0);
 	FormRatToFmpq(pauxq1,formrat,nrat);
-	if ( PadicFiniteSmallScale(BHEAD paux3,paux1,pauxq1) )
+	if ( PadicFiniteSmallScale(BHEAD paux3,paux1,pauxq1) ) {
 		return(PadicResult(outfun,paux3));
+	}
 	PadicSetRational(paux2,pauxq1);
 	PadicMul(BHEAD paux3,paux1,paux2);
 	return(PadicResult(outfun,paux3));
@@ -1784,20 +2194,28 @@ int DivPadicWithRat(PHEAD WORD *outfun, WORD *numerator, WORD *denominator,
 		PadicReduce(BHEAD paux1,0);
 		// Separate q into its power of p and rational unit, without capping it.
 		PadicSetRational(paux3,pauxq1);
-		if ( fmpq_is_zero(paux3->unit) ) {
+		if ( PadicUnitIsZero(paux3) ) {
 			// Exact zero removes any uncertainty in the numerator.
-			fmpq_zero(paux1->unit); paux1->exact = 1;
-			paux1->v = paux1->N = 0;
+			fmpq_zero(PadicUnit(paux1));
+			PadicExact(paux1) = 1;
+			PadicVal(paux1) = PadicPrec(paux1) = 0;
+			PadicReduction(paux1) = PADIC_REDUCED;
 		}
 		else {
-			PadicAddExponent(&paux1->v,paux1->v,paux3->v);
+			PadicAddExponent(&PadicVal(paux1),PadicVal(paux1),PadicVal(paux3));
 			// Exact scaling by p^w shifts a finite error bound by the same w.
-			if ( !paux1->exact ) PadicAddExponent(&paux1->N,paux1->N,paux3->v);
-			fmpq_mul(paux1->unit,paux1->unit,paux3->unit);
+			if ( !PadicIsExact(paux1) ) {
+				PadicAddExponent(&PadicPrec(paux1),PadicPrec(paux1),PadicVal(paux3));
+			}
+			fmpq_mul(PadicUnit(paux1),PadicUnit(paux1),PadicUnit(paux3));
+			/* A zero's valuation convention may need restoring after the shift. */
+			PadicReduction(paux1) = PadicUnitIsZero(paux1) ? PADIC_UNKNOWN : PADIC_NORMALIZED;
 		}
 	}
 	// Without a padic_ function numerator, q itself is the exact numerator.
-	else PadicSetRational(paux1,pauxq1);
+	else {
+		PadicSetRational(paux1,pauxq1);
+	}
 	/* Check the divisor even for a zero numerator. Divide before applying
 	   caps; PadicResult then packs the successful quotient. */
 	UnpackPadic(paux2,denominator);
@@ -1825,7 +2243,10 @@ int InvPadic(PHEAD WORD *outfun, WORD *fun)
 	UnpackPadic(paux2,fun);
 	PadicReduce(BHEAD paux2,0);
 	// Use an exact numerator 1, without introducing an intermediate bound.
-	fmpq_one(paux1->unit); paux1->v = paux1->N = 0; paux1->exact = 1;
+	fmpq_one(PadicUnit(paux1));
+	PadicVal(paux1) = PadicPrec(paux1) = 0;
+	PadicExact(paux1) = 1;
+	PadicReduction(paux1) = PADIC_REDUCED;
 	PadicDiv(BHEAD paux3,paux1,paux2);
 	return(PadicResult(outfun,paux3));
 }
@@ -1862,29 +2283,41 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 {
 	fmpz_t modulus, ppower;
 	UWORD *u, *mod, *formpower;
-	WORD *arg;
 	WORD nu, nmod, npower, nred, i;
 	slong v, N, modexp;
 	int retval = -1;
 
-	if ( TestPadic(fun) == 0 ) return(-1);
+	if ( TestPadic(fun) == 0 ) {
+		return(-1);
+	}
 	UnpackPadic(paux1,fun);
 	PadicReduce(BHEAD paux1,0);
-	v = paux1->v; N = paux1->N;
+	v = PadicVal(paux1);
+	N = PadicPrec(paux1);
 	// Exact values bypass the lossy modular candidate reconstruction.
-	if ( paux1->exact ) {
+	if ( PadicIsExact(paux1) ) {
 		WORD nnum, nden, length;
 		ulong exponent = v < 0 ? (ulong)0-(ulong)v : (ulong)v;
-		if ( !PadicPowerFits(exponent,AM.MaxTal) ) return(-1);
-		fmpq_set(pauxq1,paux1->unit);
+		if ( !PadicPowerFits(exponent,AM.MaxTal) ) {
+			return(-1);
+		}
+		fmpq_set(pauxq1,PadicUnit(paux1));
 		fmpz_pow_ui(pauxprime,PadicContext->p,exponent);
-		if ( v < 0 ) fmpz_mul(fmpq_denref(pauxq1),fmpq_denref(pauxq1),pauxprime);
-		else fmpz_mul(fmpq_numref(pauxq1),fmpq_numref(pauxq1),pauxprime);
+		if ( v < 0 ) {
+			fmpz_mul(fmpq_denref(pauxq1),fmpq_denref(pauxq1),pauxprime);
+		}
+		else {
+			fmpz_mul(fmpq_numref(pauxq1),fmpq_numref(pauxq1),pauxprime);
+		}
 		nnum = (WORD)((fmpz_bits(fmpq_numref(pauxq1))+BITSINWORD-1)/BITSINWORD);
 		nden = (WORD)((fmpz_bits(fmpq_denref(pauxq1))+BITSINWORD-1)/BITSINWORD);
 		length = MaX(nnum,nden);
-		if ( length > AM.MaxTal ) return(-1);
-		for ( i = 0; i < 2*length; i++ ) out[i] = 0;
+		if ( length > AM.MaxTal ) {
+			return(-1);
+		}
+		for ( i = 0; i < 2*length; i++ ) {
+			out[i] = 0;
+		}
 		/* Integer extraction makes the numerator positive; its return value
 		   preserves the sign needed by the rational coefficient. */
 		nnum = GetPadicInteger(fmpq_numref(pauxq1),(WORD *)out);
@@ -1893,9 +2326,7 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 		out[2*length] = (UWORD)ABS(*nratout);
 		return(0);
 	}
-	arg = fun+FUNHEAD;
-	NEXTARG(arg); NEXTARG(arg); NEXTARG(arg);
-	if ( *arg == -SNUMBER && arg[1] == 0 ) {
+	if ( PadicUnitIsZero(paux1) ) {
 		out[0] = 0;
 		out[1] = 1;
 		*nratout = INCLENG(1);
@@ -1906,7 +2337,9 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 	PadicSubExponent(&modexp,N,v);
 	if ( modexp <= 0
 	 || !PadicPowerFits((ulong)modexp,AM.MaxTal)
-	 || !PadicPowerFits(v < 0 ? (ulong)0-(ulong)v : (ulong)v,AM.MaxTal) ) return(-1);
+	 || !PadicPowerFits(v < 0 ? (ulong)0-(ulong)v : (ulong)v,AM.MaxTal) ) {
+		return(-1);
+	}
 
 	fmpz_init(modulus);
 	fmpz_init(ppower);
@@ -1914,26 +2347,18 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 	mod = NumberMalloc("ReconstructPadic");
 	formpower = NumberMalloc("ReconstructPadic");
 
-	if ( *arg == -SNUMBER ) {
-		nu = (arg[1] < 0) ? -1 : 1;
-		u[0] = WordAbs(arg[1]);
+	/* Reconstruct the reduced scratch residue, never stale input or control. */
+	if ( (fmpz_bits(fmpq_numref(PadicUnit(paux1)))+BITSINWORD-1)/BITSINWORD
+	 > (ulong)AM.MaxTal ) {
+		goto ClearAndReturn;
 	}
-	else if ( arg[ARGHEAD] == ABS(arg[*arg-1])+1 ) {
-		nu = (WORD)((ABS(arg[*arg-1])-1)/2);
-		while ( nu && arg[ARGHEAD+nu] == 0 ) nu--;
-		if ( arg[*arg-1] < 0 ) nu = -nu;
-		if ( ABS(nu) > AM.MaxTal ) goto ClearAndReturn;
-		for ( i = 0; i < ABS(nu); i++ ) u[i] = (UWORD)arg[ARGHEAD+1+i];
-	}
-	else {
-		nu = arg[ARGHEAD+PADICLIMBHEAD];
-		if ( ABS(nu) > AM.MaxTal ) goto ClearAndReturn;
-		for ( i = 0; i < ABS(nu); i++ ) u[i] = (UWORD)arg[ARGHEAD+1+PADICLIMBHEAD+i];
-	}
+	nu = GetPadicInteger(fmpq_numref(PadicUnit(paux1)),(WORD *)u);
 
 	/* mod = modulus = p^(N-v). */
 	fmpz_pow_ui(modulus,PadicContext->p,(ulong)modexp);
-	if ( (fmpz_bits(modulus)+BITSINWORD-1)/BITSINWORD > (ulong)AM.MaxTal ) goto ClearAndReturn;
+	if ( (fmpz_bits(modulus)+BITSINWORD-1)/BITSINWORD > (ulong)AM.MaxTal ) {
+		goto ClearAndReturn;
+	}
 	nmod = flint_fmpz_get_form(modulus,(WORD *)mod);
 
 	/*
@@ -1951,7 +2376,9 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 			NumberFree(quotient,"ReconstructPadic");
 			goto ClearAndReturn;
 		}
-		for ( i = 0; i < ABS(nrem); i++ ) u[i] = remainder[i];
+		for ( i = 0; i < ABS(nrem); i++ ) {
+			u[i] = remainder[i];
+		}
 		nu = nrem;
 		NumberFree(quotient,"ReconstructPadic");
 		NumberFree(remainder,"ReconstructPadic");
@@ -1968,8 +2395,12 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 		WORD num, den;
 		WORD sign = (nu < 0) ? -1 : 1;
 
-		if ( MakeRational((WORD)u[0],(WORD)mod[0],&num,&den) ) goto ClearAndReturn;
-		if ( sign < 0 ) num = -num;
+		if ( MakeRational((WORD)u[0],(WORD)mod[0],&num,&den) ) {
+			goto ClearAndReturn;
+		}
+		if ( sign < 0 ) {
+			num = -num;
+		}
 		if ( num < 0 ) {
 			out[0] = (UWORD)(-num);
 			nred = -1;
@@ -1991,10 +2422,14 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 	SetPadicInteger(fmpq_numref(pauxq1),out,nred);
 	SetPadicInteger(fmpq_denref(pauxq1),out+ABS(nred),ABS(nred));
 	fmpq_canonicalise(pauxq1);
-	if ( fmpz_divisible(fmpq_denref(pauxq1),PadicContext->p) ) goto ClearAndReturn;
-	fmpz_mul(ppower,fmpq_denref(pauxq1),fmpq_numref(paux1->unit));
+	if ( fmpz_divisible(fmpq_denref(pauxq1),PadicContext->p) ) {
+		goto ClearAndReturn;
+	}
+	fmpz_mul(ppower,fmpq_denref(pauxq1),fmpq_numref(PadicUnit(paux1)));
 	fmpz_sub(ppower,ppower,fmpq_numref(pauxq1));
-	if ( !fmpz_divisible(ppower,modulus) ) goto ClearAndReturn;
+	if ( !fmpz_divisible(ppower,modulus) ) {
+		goto ClearAndReturn;
+	}
 
 	/*
 		The reconstruction above returns only the rational unit. Now apply the
@@ -2004,12 +2439,16 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 	if ( v > 0 ) {
 		fmpz_pow_ui(ppower,PadicContext->p,(ulong)v);
 		npower = flint_fmpz_get_form(ppower,(WORD *)formpower);
-		if ( Mully(BHEAD out,&nred,formpower,npower) ) goto ClearAndReturn;
+		if ( Mully(BHEAD out,&nred,formpower,npower) ) {
+			goto ClearAndReturn;
+		}
 	}
 	else if ( v < 0 ) {
 		fmpz_pow_ui(ppower,PadicContext->p,(ulong)(-v));
 		npower = flint_fmpz_get_form(ppower,(WORD *)formpower);
-		if ( Divvy(BHEAD out,&nred,formpower,npower) ) goto ClearAndReturn;
+		if ( Divvy(BHEAD out,&nred,formpower,npower) ) {
+			goto ClearAndReturn;
+		}
 	}
 
 StoreCoefficient:
@@ -2038,8 +2477,12 @@ ClearAndReturn:
 */
 static void EnsurePadicPrintBuffer(size_t size)
 {
-	if ( AO.padicspace && size <= (size_t)AO.padicsize ) return;
-	if ( AO.padicspace ) M_free(AO.padicspace,"padicspace");
+	if ( AO.padicspace && size <= (size_t)AO.padicsize ) {
+		return;
+	}
+	if ( AO.padicspace ) {
+		M_free(AO.padicspace,"padicspace");
+	}
 	AO.padicspace = (UBYTE *)Malloc1(size,"padicspace");
 	AO.padicsize = (LONG)size;
 }
@@ -2060,8 +2503,12 @@ static int AllocatePadicPrintBuffer(LONG ncoeffs, const fmpz_t prime, LONG maxex
 {
 	size_t digits_p = fmpz_sizeinbase(prime,10), digits_exp = 1;
 
-	if ( ncoeffs < 1 ) ncoeffs = 1;
-	if ( digits_p == 0 ) digits_p = 1;
+	if ( ncoeffs < 1 ) {
+		ncoeffs = 1;
+	}
+	if ( digits_p == 0 ) {
+		digits_p = 1;
+	}
 	while ( maxexp >= 10 ) {
 		maxexp /= 10;
 		digits_exp++;
@@ -2070,7 +2517,9 @@ static int AllocatePadicPrintBuffer(LONG ncoeffs, const fmpz_t prime, LONG maxex
 	{
 		size_t per = 2*digits_p+digits_exp+5, suffix = 2*digits_p+digits_exp+32;
 		if ( per > (size_t)LONG_MAX_VALUE || suffix > (size_t)LONG_MAX_VALUE
-		 || (size_t)ncoeffs > ((size_t)LONG_MAX_VALUE-suffix)/per ) return(PADIC_SIZE);
+		 || (size_t)ncoeffs > ((size_t)LONG_MAX_VALUE-suffix)/per ) {
+			return(PADIC_SIZE);
+		}
 		AO.padicncoeffs = ncoeffs;
 		EnsurePadicPrintBuffer((size_t)ncoeffs*per+suffix);
 	}
@@ -2098,33 +2547,50 @@ int PrintPadic(WORD *fun)
 	slong width;
 	int status;
 	size_t size;
-	if ( !PadicActive || !TestPadic(fun) ) return(0);
+	if ( !PadicActive || !TestPadic(fun) ) {
+		return(0);
+	}
 	UnpackPadic(paux1,fun);
 	PadicReduce(BHEAD paux1,0);
-	if ( !paux1->exact ) PadicSubExponent(&width,paux1->N,paux1->v);
+	if ( !PadicIsExact(paux1) ) {
+		PadicSubExponent(&width,PadicPrec(paux1),PadicVal(paux1));
+	}
 	prime = fmpz_get_str(NULL,10,PadicContext->p);
-	if ( paux1->exact ) {
-		unit = fmpz_get_str(NULL,10,fmpq_numref(paux1->unit));
+	if ( PadicIsExact(paux1) ) {
+		unit = fmpz_get_str(NULL,10,fmpq_numref(PadicUnit(paux1)));
 		size = strlen(prime)+strlen(unit)+80;
 		EnsurePadicPrintBuffer(size);
-		if ( paux1->v == 0 ) snprintf((char *)AO.padicspace,size,"(%s)",unit);
-		else snprintf((char *)AO.padicspace,size,"(%s*%s^(%lld))",unit,prime,(long long)paux1->v);
+		if ( PadicVal(paux1) == 0 ) {
+			snprintf((char *)AO.padicspace,size,"(%s)",unit);
+		}
+		else {
+			snprintf((char *)AO.padicspace,size,"(%s*%s^(%lld))",unit,prime,(long long)PadicVal(paux1));
+		}
 		flint_free(unit);
 	}
 	else {
 		// Trailing unknown digits do not require space for the entire cap.
-		count = fmpq_is_zero(paux1->unit) ? 1
-			: (LONG)fmpz_flog(fmpq_numref(paux1->unit),PadicContext->p)+1;
+		count = PadicUnitIsZero(paux1) ? 1
+			: (LONG)fmpz_flog(fmpq_numref(PadicUnit(paux1)),PadicContext->p)+1;
 		status = AllocatePadicPrintBuffer(count,PadicContext->p,LONG_MAX_VALUE);
-		if ( status ) { flint_free(prime); PadicError(status); }
-		padic_prec(PadicAux->display) = paux1->N;
-		padic_val(PadicAux->display) = fmpq_is_zero(paux1->unit) ? 0 : paux1->v;
-		fmpz_set(padic_unit(PadicAux->display),fmpq_numref(paux1->unit));
+		if ( status ) {
+			flint_free(prime);
+			PadicError(status);
+		}
+		padic_prec(PadicAux->display) = PadicPrec(paux1);
+		padic_val(PadicAux->display) = PadicUnitIsZero(paux1) ? 0 : PadicVal(paux1);
+		fmpz_set(padic_unit(PadicAux->display),fmpq_numref(PadicUnit(paux1)));
 		series = padic_get_str(NULL,PadicAux->display,PadicContext);
-		if ( !series ) { flint_free(prime); return(0); }
-		if ( fmpq_is_zero(paux1->unit) )
-			snprintf((char *)AO.padicspace,(size_t)AO.padicsize,"(O(%s^%lld))",prime,(long long)paux1->N);
-		else snprintf((char *)AO.padicspace,(size_t)AO.padicsize,"(%s+O(%s^%lld))",series,prime,(long long)paux1->N);
+		if ( !series ) {
+			flint_free(prime);
+			return(0);
+		}
+		if ( PadicUnitIsZero(paux1) ) {
+			snprintf((char *)AO.padicspace,(size_t)AO.padicsize,"(O(%s^%lld))",prime,(long long)PadicPrec(paux1));
+		}
+		else {
+			snprintf((char *)AO.padicspace,(size_t)AO.padicsize,"(%s+O(%s^%lld))",series,prime,(long long)PadicPrec(paux1));
+		}
 		flint_free(series);
 	}
 	flint_free(prime);
@@ -2147,7 +2613,9 @@ int CoToPadic(UBYTE *s)
 		MesPrint("&Forgotten %#startpadic instruction?");
 		return(1);
 	}
-	while ( *s == ' ' || *s == ',' || *s == '\t' ) s++;
+	while ( *s == ' ' || *s == ',' || *s == '\t' ) {
+		s++;
+	}
 	if ( *s ) {
 		MesPrint("&Illegal argument(s) in ToPadic statement: '%s'",s);
 		return(1);
@@ -2169,7 +2637,9 @@ int CoPadicToRat(UBYTE *s)
 		MesPrint("&Forgotten %#startpadic instruction?");
 		return(1);
 	}
-	while ( *s == ' ' || *s == ',' || *s == '\t' ) s++;
+	while ( *s == ' ' || *s == ',' || *s == '\t' ) {
+		s++;
+	}
 	if ( *s ) {
 		MesPrint("&Illegal argument(s) in PadicToRat statement: '%s'",s);
 		return(1);
@@ -2190,16 +2660,27 @@ int CoFromPadic(UBYTE *s)
 	int type;
 	UBYTE *t, c;
 
-	while ( *s == ' ' || *s == ',' || *s == '\t' ) s++;
+	while ( *s == ' ' || *s == ',' || *s == '\t' ) {
+		s++;
+	}
 	t = SkipAName(s);
-	if ( t == 0 ) goto syntaxerror;
-	c = *t; *t = 0;
+	if ( t == 0 ) {
+		goto syntaxerror;
+	}
+	c = *t;
+	*t = 0;
 	type = GetName(AC.varnames,s,&numfun,NOAUTO);
 	*t = c;
 	if ( type != CFUNCTION || functions[numfun].spec != 0
-	  || numfun + FUNCTION == PADICFUN ) goto syntaxerror;
-	while ( *t == ' ' || *t == ',' || *t == '\t' ) t++;
-	if ( *t ) goto syntaxerror;
+	  || numfun + FUNCTION == PADICFUN ) {
+		goto syntaxerror;
+	}
+	while ( *t == ' ' || *t == ',' || *t == '\t' ) {
+		t++;
+	}
+	if ( *t ) {
+		goto syntaxerror;
+	}
 	Add3Com(TYPEFROMPADIC,numfun+FUNCTION);
 	return(0);
 
@@ -2234,7 +2715,9 @@ int ToPadic(PHEAD WORD *term, WORD level)
 	WORD *t, *tstop, *oldwork, nsize, ncoef;
 	int length, status;
 
-	if ( !PadicActive ) return(1);
+	if ( !PadicActive ) {
+		return(1);
+	}
 
 	t = term + *term;
 	ncoef = t[-1];          
@@ -2258,8 +2741,12 @@ int ToPadic(PHEAD WORD *term, WORD level)
 	PadicReduce(BHEAD paux1,1);
 	// Include the existing monomial and the new outer coefficient.
 	length = PadicPackedSize(paux1);
-	if ( length < 0 || tstop-term+length+3 > AM.MaxTer/(LONG)sizeof(WORD) ) PadicError(PADIC_SIZE);
-	if ( PadicResult(tstop,paux1) ) return(0);
+	if ( length < 0 || tstop-term+length+3 > AM.MaxTer/(LONG)sizeof(WORD) ) {
+		PadicError(PADIC_SIZE);
+	}
+	if ( PadicResult(tstop,paux1) ) {
+		return(0);
+	}
 	tstop += tstop[1]; /* advance past the newly written padic_ */
 	*tstop++ = 1;
 	*tstop++ = 1;
@@ -2288,7 +2775,9 @@ int PadicToRat(PHEAD WORD *term, WORD level)
 	WORD *tstop, *t, *stop, *from, nsize, nsign, ncoef, i;
 	UWORD *rat;
 
-	if ( !PadicActive ) return(1);
+	if ( !PadicActive ) {
+		return(1);
+	}
 
 	tstop = term + *term;
 	nsize = ABS(tstop[-1]);
@@ -2301,7 +2790,9 @@ int PadicToRat(PHEAD WORD *term, WORD level)
 	*/
 	while ( t < tstop ) {
 		if ( *t == PADICFUN && t + t[1] == tstop && TestPadic(t)
-		 && nsize == 3 && tstop[0] == 1 && tstop[1] == 1 ) break;
+		 && nsize == 3 && tstop[0] == 1 && tstop[1] == 1 ) {
+			break;
+		}
 		t += t[1];
 	}
 	if ( t < tstop ) {
@@ -2343,11 +2834,11 @@ int PadicToRat(PHEAD WORD *term, WORD level)
 }
 /*
  		#] PadicToRat :
-		#[ FromPadic :
+ 		#[ FromPadic :
 
 	Runtime implementation of `FromPadic, f;`.
-	Each syntactically valid padic_ function becomes an ordinary function f with the 
-	same fields:
+	Each syntactically valid padic_ function becomes an ordinary function f
+	with the same fields:
 	- padic_(p,v,u) becomes f(p,v,u),
 	- padic_(p,v,N,u) becomes f(p,v,N,u).
 	Compact units expand to ordinary signed integer arguments for matching.
@@ -2364,13 +2855,21 @@ int FromPadic(PHEAD WORD *term, WORD level, WORD target)
 	stop = term+*term;
 	stop -= ABS(stop[-1]);
 	for ( t = term+1; t < stop; t += t[1] ) {
-		if ( *t == PADICFUN && TestPadic(t) ) break;
+		if ( *t == PADICFUN && TestPadic(t) ) {
+			break;
+		}
 	}
-	if ( t == stop ) return(Generator(BHEAD term,level));
+	if ( t == stop ) {
+		return(Generator(BHEAD term,level));
+	}
 	first = t;
-	if ( AT.WorkPointer < term+*term ) AT.WorkPointer = term+*term;
-	newterm = AT.WorkPointer; out = newterm+1;
-	t = term+1; len = first-t;
+	if ( AT.WorkPointer < term+*term ) {
+		AT.WorkPointer = term+*term;
+	}
+	newterm = AT.WorkPointer;
+	out = newterm+1;
+	t = term+1;
+	len = first-t;
 	NCOPY(out,t,len);
 	while ( t < stop ) {
 		if ( t == first || (*t == PADICFUN && TestPadic(t)) ) {
@@ -2379,15 +2878,20 @@ int FromPadic(PHEAD WORD *term, WORD level, WORD target)
 			while ( arg < t+t[1] ) {
 				WORD *next = arg;
 				NEXTARG(next);
-				if ( next == t+t[1] ) break;
+				if ( next == t+t[1] ) {
+					break;
+				}
 				arg = next;
 			}
-			len = arg-t; NCOPY(out,t,len);
+			len = arg-t;
+			NCOPY(out,t,len);
 			if ( *t == -SNUMBER ) {
-				len = 2; NCOPY(out,t,len);
+				len = 2;
+				NCOPY(out,t,len);
 			}
 			else if ( t[ARGHEAD] == ABS(t[*t-1])+1 ) {
-				len = *t; NCOPY(out,t,len);
+				len = *t;
+				NCOPY(out,t,len);
 			}
 			else {
 				len = ExpandPadicArgument(out,t);
@@ -2398,10 +2902,12 @@ int FromPadic(PHEAD WORD *term, WORD level, WORD target)
 			*fun = target;
 		}
 		else {
-			len = t[1]; NCOPY(out,t,len);
+			len = t[1];
+			NCOPY(out,t,len);
 		}
 	}
-	len = term+*term-stop; NCOPY(out,stop,len);
+	len = term+*term-stop;
+	NCOPY(out,stop,len);
 	*newterm = (WORD)(out-newterm);
 	AT.WorkPointer = out;
 	retval = Generator(BHEAD newterm,level);
@@ -2409,7 +2915,7 @@ int FromPadic(PHEAD WORD *term, WORD level, WORD target)
 	return(retval);
 }
 /*
-		#] FromPadic :
+ 		#] FromPadic :
   	#] Compiler/runtime statements :
   	#[ Sorting :
  		#[ AddWithPadic :
@@ -2435,27 +2941,45 @@ int AddWithPadic(PHEAD WORD **ps1, WORD **ps2)
 	WORD *s1, *s2, *t1, *t2, i, j, jj;
 	int padicret;
 
-	if ( !PadicActive ) return(0);
+	if ( !PadicActive ) {
+		return(0);
+	}
 
 	s1 = *ps1;
 	s2 = *ps2;
-	coef1 = s1 + *s1; size1 = coef1[-1]; coef1 -= ABS(size1);
-	coef2 = s2 + *s2; size2 = coef2[-1]; coef2 -= ABS(size2);
+	coef1 = s1 + *s1;
+	size1 = coef1[-1];
+	coef1 -= ABS(size1);
+	coef2 = s2 + *s2;
+	size2 = coef2[-1];
+	coef2 -= ABS(size2);
 
 	/* Compare1 validated the final object as the p-adic coefficient. */
 	if ( AT.SortPadicMode == 3 ) {
 		/* Both coefficients are normalized padic_ records. */
-		fun1 = s1+1; while ( fun1+fun1[1] < coef1 ) fun1 += fun1[1];
-		fun2 = s2+1; while ( fun2+fun2[1] < coef2 ) fun2 += fun2[1];
+		fun1 = s1+1;
+		while ( fun1+fun1[1] < coef1 ) {
+			fun1 += fun1[1];
+		}
+		fun2 = s2+1;
+		while ( fun2+fun2[1] < coef2 ) {
+			fun2 += fun2[1];
+		}
 	}
 	else if ( AT.SortPadicMode == 1 ) {
 		/* First coefficient is padic_, second is rational. */
-		fun1 = s1+1; while ( fun1+fun1[1] < coef1 ) fun1 += fun1[1];
+		fun1 = s1+1;
+		while ( fun1+fun1[1] < coef1 ) {
+			fun1 += fun1[1];
+		}
 		fun2 = coef2;
 	}
 	else if ( AT.SortPadicMode == 2 ) {
 		/* Second coefficient is padic_, first is rational. */
-		fun2 = s2+1; while ( fun2+fun2[1] < coef2 ) fun2 += fun2[1];
+		fun2 = s2+1;
+		while ( fun2+fun2[1] < coef2 ) {
+			fun2 += fun2[1];
+		}
 		fun1 = coef1;
 	}
 	else {
@@ -2467,10 +2991,15 @@ int AddWithPadic(PHEAD WORD **ps1, WORD **ps2)
 	}
 
 	fun3 = TermMalloc("AddWithPadic");
-	if ( AT.SortPadicMode == 3 ) padicret = AddPadic(BHEAD fun3,fun1,fun2);
-	else if ( AT.SortPadicMode == 1 )
+	if ( AT.SortPadicMode == 3 ) {
+		padicret = AddPadic(BHEAD fun3,fun1,fun2);
+	}
+	else if ( AT.SortPadicMode == 1 ) {
 		padicret = AddRatToPadic(BHEAD fun3,fun1,(UWORD *)coef2,size2);
-	else padicret = AddRatToPadic(BHEAD fun3,fun2,(UWORD *)coef1,size1);
+	}
+	else {
+		padicret = AddRatToPadic(BHEAD fun3,fun2,(UWORD *)coef1,size1);
+	}
 	if ( padicret ) {
 		TermFree(fun3,"AddWithPadic");
 		/* Exact zero and discarded zero balls remove both terms. */
@@ -2483,26 +3012,51 @@ int AddWithPadic(PHEAD WORD **ps1, WORD **ps2)
 		/* Prefer overwriting an existing padic_ record in-place if it fits. */
 		if ( fun1[1] == fun3[1] ) {
 Over1:
-			i = fun3[1]; t1 = fun1; t2 = fun3; NCOPY(t1,t2,i);
-			*t1++ = 1; *t1++ = 1; *t1++ = 3;
-			*s1 = t1-s1; goto Finished;
+			i = fun3[1];
+			t1 = fun1;
+			t2 = fun3;
+			NCOPY(t1,t2,i);
+			*t1++ = 1;
+			*t1++ = 1;
+			*t1++ = 3;
+			*s1 = t1-s1;
+			goto Finished;
 		}
 		else if ( fun2[1] == fun3[1] ) {
 Over2:
-			i = fun3[1]; t1 = fun2; t2 = fun3; NCOPY(t1,t2,i);
-			*t1++ = 1; *t1++ = 1; *t1++ = 3;
-			*s2 = t1-s2; *ps1 = s2; goto Finished;
+			i = fun3[1];
+			t1 = fun2;
+			t2 = fun3;
+			NCOPY(t1,t2,i);
+			*t1++ = 1;
+			*t1++ = 1;
+			*t1++ = 3;
+			*s2 = t1-s2;
+			*ps1 = s2;
+			goto Finished;
 		}
-		else if ( fun1[1] >= fun3[1] ) goto Over1;
-		else if ( fun2[1] >= fun3[1] ) goto Over2;
+		else if ( fun1[1] >= fun3[1] ) {
+			goto Over1;
+		}
+		else if ( fun2[1] >= fun3[1] ) {
+			goto Over2;
+		}
 	}
 	else if ( AT.SortPadicMode == 1 ) {
-		if ( fun1[1] >= fun3[1] ) goto Over1;
-		else if ( fun3[1]+3 <= ABS(size2) ) goto Over2;
+		if ( fun1[1] >= fun3[1] ) {
+			goto Over1;
+		}
+		else if ( fun3[1]+3 <= ABS(size2) ) {
+			goto Over2;
+		}
 	}
 	else if ( AT.SortPadicMode == 2 ) {
-		if ( fun2[1] >= fun3[1] ) goto Over2;
-		else if ( fun3[1]+3 <= ABS(size1) ) goto Over1;
+		if ( fun2[1] >= fun3[1] ) {
+			goto Over2;
+		}
+		else if ( fun3[1]+3 <= ABS(size1) ) {
+			goto Over1;
+		}
 	}
 
 	jj = fun1-s1;
@@ -2515,9 +3069,15 @@ Over2:
 		fun1 = s1+jj;
 	}
 	t1 = S->sFill;
-	for ( i = 0; i < jj; i++ ) *t1++ = s1[i];
-	i = fun3[1]; s1 = fun3; NCOPY(t1,s1,i);
-	*t1++ = 1; *t1++ = 1; *t1++ = 3;
+	for ( i = 0; i < jj; i++ ) {
+		*t1++ = s1[i];
+	}
+	i = fun3[1];
+	s1 = fun3;
+	NCOPY(t1,s1,i);
+	*t1++ = 1;
+	*t1++ = 1;
+	*t1++ = 3;
 	*ps1 = S->sFill;
 	**ps1 = t1-*ps1;
 	S->sFill = t1;
@@ -2550,21 +3110,39 @@ int MergeWithPadic(PHEAD WORD **interm1, WORD **interm2)
 	WORD jj, *t1, *t2, i, *term1 = *interm1, *term2 = *interm2;
 	int retval = 0, padicret;
 
-	if ( !PadicActive ) return(0);
+	if ( !PadicActive ) {
+		return(0);
+	}
 
-	coef1 = term1+*term1; size1 = coef1[-1]; coef1 -= ABS(size1);
-	coef2 = term2+*term2; size2 = coef2[-1]; coef2 -= ABS(size2);
+	coef1 = term1+*term1;
+	size1 = coef1[-1];
+	coef1 -= ABS(size1);
+	coef2 = term2+*term2;
+	size2 = coef2[-1];
+	coef2 -= ABS(size2);
 	/* Compare1 validated the final object as the p-adic coefficient. */
 	if ( AT.SortPadicMode == 3 ) {
-		fun1 = term1+1; while ( fun1+fun1[1] < coef1 ) fun1 += fun1[1];
-		fun2 = term2+1; while ( fun2+fun2[1] < coef2 ) fun2 += fun2[1];
+		fun1 = term1+1;
+		while ( fun1+fun1[1] < coef1 ) {
+			fun1 += fun1[1];
+		}
+		fun2 = term2+1;
+		while ( fun2+fun2[1] < coef2 ) {
+			fun2 += fun2[1];
+		}
 	}
 	else if ( AT.SortPadicMode == 1 ) {
-		fun1 = term1+1; while ( fun1+fun1[1] < coef1 ) fun1 += fun1[1];
+		fun1 = term1+1;
+		while ( fun1+fun1[1] < coef1 ) {
+			fun1 += fun1[1];
+		}
 		fun2 = coef2;
 	}
 	else if ( AT.SortPadicMode == 2 ) {
-		fun2 = term2+1; while ( fun2+fun2[1] < coef2 ) fun2 += fun2[1];
+		fun2 = term2+1;
+		while ( fun2+fun2[1] < coef2 ) {
+			fun2 += fun2[1];
+		}
 		fun1 = coef1;
 	}
 	else {
@@ -2576,10 +3154,15 @@ int MergeWithPadic(PHEAD WORD **interm1, WORD **interm2)
 	}
 
 	fun3 = TermMalloc("MergeWithPadic");
-	if ( AT.SortPadicMode == 3 ) padicret = AddPadic(BHEAD fun3,fun1,fun2);
-	else if ( AT.SortPadicMode == 1 )
+	if ( AT.SortPadicMode == 3 ) {
+		padicret = AddPadic(BHEAD fun3,fun1,fun2);
+	}
+	else if ( AT.SortPadicMode == 1 ) {
 		padicret = AddRatToPadic(BHEAD fun3,fun1,(UWORD *)coef2,size2);
-	else padicret = AddRatToPadic(BHEAD fun3,fun2,(UWORD *)coef1,size1);
+	}
+	else {
+		padicret = AddRatToPadic(BHEAD fun3,fun2,(UWORD *)coef1,size1);
+	}
 	if ( padicret ) {
 		TermFree(fun3,"MergeWithPadic");
 		AT.SortPadicMode = 0;
@@ -2589,47 +3172,75 @@ int MergeWithPadic(PHEAD WORD **interm1, WORD **interm2)
 		if ( fun1[1] + ABS(size1) == fun3[1] + 3 ) {
 OnTopOf1:
 			/* The new (padic_ + 1/1) fits exactly on top of the old suffix. */
-			t1 = fun3; t2 = fun1;
-			for ( i = 0; i < fun3[1]; i++ ) *t2++ = *t1++;
-			*t2++ = 1; *t2++ = 1; *t2++ = 3;
+			t1 = fun3;
+			t2 = fun1;
+			for ( i = 0; i < fun3[1]; i++ ) {
+				*t2++ = *t1++;
+			}
+			*t2++ = 1;
+			*t2++ = 1;
+			*t2++ = 3;
 			retval = 1;
 		}
 		else if ( fun1[1] + ABS(size1) > fun3[1] + 3 ) {
 Shift1:
 			/* There is slack in term1; shift the tail down and rewrite in place. */
-			t2 = term1 + *term1; tt = t2;
-			*--t2 = 3; *--t2 = 1; *--t2 = 1;
+			t2 = term1 + *term1;
+			tt = t2;
+			*--t2 = 3;
+			*--t2 = 1;
+			*--t2 = 1;
 			t1 = fun3 + fun3[1];
-			for ( i = 0; i < fun3[1]; i++ ) *--t2 = *--t1;
+			for ( i = 0; i < fun3[1]; i++ ) {
+				*--t2 = *--t1;
+			}
 			t1 = fun1;
-			while ( t1 > term1 ) *--t2 = *--t1;
-			*t2 = tt-t2; term1 = t2;
+			while ( t1 > term1 ) {
+				*--t2 = *--t1;
+			}
+			*t2 = tt-t2;
+			term1 = t2;
 			retval = 1;
 		}
 		else {
 			jj = fun3[1]-fun1[1]+3-ABS(size1);
 Over1:
 			/* term1 needs to grow: move the start pointer back by jj words. */
-			t2 = term1-jj; t1 = term1;
-			while ( t1 < fun1 ) *t2++ = *t1++;
+			t2 = term1-jj;
+			t1 = term1;
+			while ( t1 < fun1 ) {
+				*t2++ = *t1++;
+			}
 			term1 -= jj;
 			*term1 += jj;
-			for ( i = 0; i < fun3[1]; i++ ) *t2++ = fun3[i];
-			*t2++ = 1; *t2++ = 1; *t2++ = 3;
+			for ( i = 0; i < fun3[1]; i++ ) {
+				*t2++ = fun3[i];
+			}
+			*t2++ = 1;
+			*t2++ = 1;
+			*t2++ = 3;
 			retval = 1;
 		}
 	}
 	else if ( AT.SortPadicMode == 1 ) {
-		if ( fun1[1] + ABS(size1) == fun3[1] + 3 ) goto OnTopOf1;
-		else if ( fun1[1] + ABS(size1) > fun3[1] + 3 ) goto Shift1;
+		if ( fun1[1] + ABS(size1) == fun3[1] + 3 ) {
+			goto OnTopOf1;
+		}
+		else if ( fun1[1] + ABS(size1) > fun3[1] + 3 ) {
+			goto Shift1;
+		}
 		else {
 			jj = fun3[1]-fun1[1]+3-ABS(size1);
 			goto Over1;
 		}
 	}
 	else {
-		if ( fun3[1] + 3 == ABS(size1) ) goto OnTopOf1;
-		else if ( fun3[1] + 3 < ABS(size1) ) goto Shift1;
+		if ( fun3[1] + 3 == ABS(size1) ) {
+			goto OnTopOf1;
+		}
+		else if ( fun3[1] + 3 < ABS(size1) ) {
+			goto Shift1;
+		}
 		else {
 			jj = fun3[1]+3-ABS(size1);
 			goto Over1;
