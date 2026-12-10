@@ -2466,14 +2466,19 @@ redoshort:
 				}
 				else {
 					CheckPadicPrime(t);
+					/*
+						With more than one factor, the running product stays
+						unpacked in the worker's PADIC_AUX (MulPadicProduct)
+						until the final coefficient block packs it once.
+					*/
 					if ( withpadic == 0 ) {
 						firstpadic = t;
 					}
 					else if ( withpadic == 1 ) {
-						if ( MulPadic(BHEAD padicaccum,firstpadic,t) ) goto NormZero;
+						if ( MulPadicProduct(BHEAD firstpadic,t) ) goto NormZero;
 					}
 					else {
-						if ( MulPadic(BHEAD padicaccum,padicaccum,t) ) goto NormZero;
+						if ( MulPadicProduct(BHEAD 0,t) ) goto NormZero;
 					}
 					withpadic++;
 				}
@@ -2858,11 +2863,15 @@ TryAgain:;
 						   numerator by this factor in one operation. Separate capped
 						   multiplication or inversion could lose exact cancellation
 						   or needed digits. Later denominator factors follow below. */
+						/* An unpacked running product is packed for the division;
+						   the packed quotient then acts as a single first factor. */
+						if ( withpadic > 1 ) PackPadicProduct(BHEAD padicaccum);
 						if ( DivPadicWithRat(BHEAD padicaccum,
 							withpadic ? (withpadic == 1 ? firstpadic : padicaccum) : 0,
 							t,(UWORD *)n_coef,ncoef) ) goto NormZero;
 						n_coef[0] = n_coef[1] = 1; ncoef = 3;
-						withpadic = withpadic ? withpadic+1 : 2;
+						firstpadic = padicaccum;
+						withpadic = 1;
 						tt = to = t;
 						while ( r < m ) *to++ = *r++;
 						*to++ = 1; *to++ = 1; *to++ = 3;
@@ -4197,29 +4206,33 @@ NoRep:
 #endif
 	#ifdef WITHFLINT
 		if ( withpadic ) {
-			WORD *padicfunction = (withpadic == 1) ? firstpadic : padicaccum;
 	/*
+			withpadic == 1: firstpadic is the only factor, in the term or a
+			quotient packed in padicaccum. withpadic > 1: the running product
+			is unpacked in PADIC_AUX and is packed here, or used directly by
+			MulRatToPadic (NULL function).
 			First check whether the coefficient is already 1/1.
 	*/
 			if ( ncoef == 3 && n_coef[0] == 1 && n_coef[1] == 1 ) {
-				if ( withpadic == 1 ) {
-					if ( ReducePadic(BHEAD m,padicfunction) ) {
+				if ( withpadic == 1 && firstpadic != padicaccum ) {
+					if ( ReducePadic(BHEAD m,firstpadic) ) {
 						goto NormZero;
 					}
-					AT.PadicPos = m-termout;
-					m += m[1];
+				}
+				else if ( withpadic == 1 ) {
+					WORD *from = padicaccum, *to = m;
+					i = from[1];
+					NCOPY(to,from,i)
 				}
 				else {
-					AT.PadicPos = m-termout;
-					i = padicfunction[1];
-					NCOPY(m,padicfunction,i)
+					PackPadicProduct(BHEAD m);
 				}
 			}
 			else {
-				if ( MulRatToPadic(BHEAD m,padicfunction,(UWORD *)n_coef,ncoef) ) goto NormZero;
-				AT.PadicPos = m-termout;
-				m += m[1];
+				if ( MulRatToPadic(BHEAD m,withpadic == 1 ? firstpadic : 0,(UWORD *)n_coef,ncoef) ) goto NormZero;
 			}
+			AT.PadicPos = m-termout;
+			m += m[1];
 			n_coef[0] = 1; n_coef[1] = 1; ncoef = 3;
 		}
 		else AT.PadicPos = 0;

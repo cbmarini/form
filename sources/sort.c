@@ -2435,8 +2435,8 @@ WORD Compare1(PHEAD WORD *term1, WORD *term2, WORD level)
 	while ( t1 < stopper1 && t2 < stopper2 ) {
 #ifdef WITHFLINT
 		if ( level == 0 && AC.activePadic ) {
-			WORD padic1 = *t1 == PADICFUN && t1+t1[1] == stopper1 && TestPadic(t1);
-			WORD padic2 = *t2 == PADICFUN && t2+t2[1] == stopper2 && TestPadic(t2);
+			WORD padic1 = *t1 == PADICFUN && t1+t1[1] == stopper1 && TestSortPadic(BHEAD term1,t1,0);
+			WORD padic2 = *t2 == PADICFUN && t2+t2[1] == stopper2 && TestSortPadic(BHEAD term2,t2,1);
 			/* A terminal p-adic coefficient ends the monomial, just like a rational. */
 			if ( padic1 && padic2 ) { AT.SortPadicMode = 3; return(0); }
 			if ( padic1 ) return(PREV(AR.SortType == SORTLOWFIRST ? 1 : -1));
@@ -2850,11 +2850,11 @@ NoPoly:
 #endif
 #ifdef WITHFLINT
 	if ( level == 0 && t1 < stopper1 && *t1 == PADICFUN && t1+t1[1] == stopper1
-			&& TestPadic(t1) && AC.activePadic ) {
+			&& TestSortPadic(BHEAD term1,t1,0) && AC.activePadic ) {
 		AT.SortPadicMode = 1; return(0);
 	}
 	else if ( level == 0 && t2 < stopper2 && *t2 == PADICFUN && t2+t2[1] == stopper2
-			&& TestPadic(t2) && AC.activePadic ) {
+			&& TestSortPadic(BHEAD term2,t2,1) && AC.activePadic ) {
 		AT.SortPadicMode = 2; return(0);
 	}
 #endif

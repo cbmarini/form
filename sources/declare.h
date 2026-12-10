@@ -1776,6 +1776,7 @@ int StrictRounding(PHEAD WORD *, WORD, WORD, WORD);
 
 #ifdef WITHFLINT
 int TestPadic(WORD *);
+int TestSortPadic(PHEAD WORD *, WORD *, int);
 int TestLimbTerm(const WORD *);
 LONG PadicLimbCapacity(LONG);
 int ExpandPadicArgument(WORD *, const WORD *);
@@ -1797,6 +1798,8 @@ int PrintPadic(WORD *fun);
 int AddWithPadic(PHEAD WORD **,WORD **);
 int MergeWithPadic(PHEAD WORD **,WORD **);
 int MulPadic(PHEAD WORD *, WORD *, WORD *);
+int MulPadicProduct(PHEAD WORD *, WORD *);
+void PackPadicProduct(PHEAD WORD *);
 int DivPadic(PHEAD WORD *, WORD *, WORD *);
 int DivPadicWithRat(PHEAD WORD *, WORD *, WORD *, UWORD *, WORD);
 int InvPadic(PHEAD WORD *, WORD *);
