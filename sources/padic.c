@@ -56,6 +56,7 @@
 #include <flint/flint.h>
 #include <flint/fmpz.h>
 #include <flint/fmpq.h>
+#include <flint/mpn_extras.h>
 #include <flint/padic.h>
 #include <flint/ulong_extras.h>
 
@@ -143,6 +144,14 @@ typedef struct PADIC_AUX_ {
 	PADIC_VALUE *products; /* Normalize's running product per AT.NormDepth */
 	LONG nproducts;        /* Number of allocated products */
 	WORD sortposition[2];  /* Coefficient offsets in Compare1's two terms */
+	mp_limb_t *mullimbs;   /* PadicMulReduced: modulus, inverse, operands, result */
+	slong mulexponent;     /* Exponent of the modulus in mullimbs, or -1 */
+	slong nmullimbs;       /* Limbs of that modulus */
+	slong mulcapacity;     /* Allocated limbs in mullimbs */
+	ulong mulnorm;         /* Left shift that normalizes the modulus */
+	ulong mulinv;          /* Inverse of a one-limb modulus, else of its top limbs */
+	slong scaleexponent;   /* PadicMulSmallRat: width of scaleinv, or -1 */
+	ulong scaled, scaleinv; /* Denominator d and 1/(p^width mod d) mod d */
 } PADIC_AUX;
 
 /*
@@ -248,7 +257,8 @@ static inline int PadicUnitIsInteger(const PADIC_VALUE *value)
   	#[ Context and auxiliary storage :
  		#[ InitPadicAux :
 
-	Initializes one worker's rational units, display value and modulus cache.
+	Initializes one worker's rational units, display value, modulus cache and
+	the product and scaling caches.
 	Initialize scalar fields too: scratch reuse must never inherit knowledge.
 	Each value carries its own precision, and powers are allocated only when
 	requested. Normalize's products start empty.
@@ -258,6 +268,10 @@ static void InitPadicAux(PADIC_AUX *aux)
 	aux->products = NULL;
 	aux->nproducts = 0;
 	aux->sortposition[0] = aux->sortposition[1] = 0;
+	aux->mullimbs = NULL;
+	aux->mulexponent = aux->scaleexponent = -1;
+	aux->nmullimbs = aux->mulcapacity = 0;
+	aux->mulnorm = aux->mulinv = aux->scaled = aux->scaleinv = 0;
 	fmpq_init(PadicUnit(&aux->p1));
 	fmpq_init(PadicUnit(&aux->p2));
 	fmpq_init(PadicUnit(&aux->p3));
@@ -286,6 +300,9 @@ static void ClearSinglePadicAux(PADIC_AUX *aux)
 	}
 	if ( aux->products ) {
 		M_free(aux->products,"PADIC_AUX products");
+	}
+	if ( aux->mullimbs ) {
+		M_free(aux->mullimbs,"PADIC_AUX mullimbs");
 	}
 	fmpq_clear(aux->p1.unit);
 	fmpq_clear(aux->p2.unit);
@@ -1882,6 +1899,192 @@ static void PadicAdd(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x, const PADIC_V
 }
 /*
  		#] PadicAdd :
+ 		#[ PadicMulLimbs :
+
+	Loads the positive integer u into the n limbs at out, shifted left by norm
+	like the normalized modulus d. Returns 1 when u is below the modulus, so
+	that out < d, and 0 otherwise (out is then scratch). A one-limb modulus
+	is kept unshifted (norm 0).
+*/
+static int PadicMulLimbs(mp_limb_t *out, const fmpz *u, slong n,
+	ulong norm, const mp_limb_t *d)
+{
+	if ( (slong)fmpz_size(u) > n ) {
+		return(0);
+	}
+	fmpz_get_ui_array(out,n,u);
+	/* A bit shifted out means u >= 2^(n*FLINT_BITS-norm) > modulus. */
+	if ( norm && mpn_lshift(out,out,n,(unsigned int)norm) ) {
+		return(0);
+	}
+	return(mpn_cmp(out,d,n) < 0);
+}
+/*
+ 		#] PadicMulLimbs :
+ 		#[ PadicMulReduced :
+
+	Fast path of PadicMul for two reduced values with nonzero units, at least
+	one of them finite: the common product of stored coefficients. A finite
+	reduced unit is a positive integer below p^(N-v), an exact one a nonzero
+	integer; neither is divisible by p. The product is therefore finite, its
+	unit is again a p-adic unit and it cannot be a zero ball or gain valuation.
+	val and prec are PadicMul's checked valuation and justified bound.
+
+	The active caps are applied to prec exactly as PadicApplyCaps does for a
+	finite nonzero value, including its v+R range check. With width =
+	prec-val, the residue of the product modulo M = p^width is computed with
+	a normalized copy of M and precomputed inverses, as FLINT's modular
+	arithmetic does:
+	- a one-limb M: n_mulmod2_preinv;
+	- an operand of one limb: one multiplication by that limb and a single
+	  quotient-limb division step (flint_mpn_divrem_preinv1);
+	- otherwise flint_mpn_mulmod_preinvn.
+	The larger operands must be below M. A negative exact unit is multiplied
+	by its magnitude, and the nonzero residue r becomes M-r. This replaces
+	the rational product, the reduction dispatch and fmpz_mod of the general
+	path; the residue, bound, valuation and state equal the general result.
+
+	M, its normalization shift and inverses are kept in the worker's mullimbs
+	for the last width. A new width takes M from CachedPadicModulus, so the
+	fast path requests no power that fails a size check: a failing request
+	declines. Declining also covers caps that leave no digits,
+	unrepresentable widths and larger operands, and happens before out is
+	written, so out may alias x or y.
+
+	Return value:
+	- 1 with the reduced product in out,
+	- 0 if the general path must compute the product.
+	A failed v+R range check terminates the run, as in PadicApplyCaps.
+*/
+static int PadicMulReduced(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x,
+	const PADIC_VALUE *y, slong val, slong prec)
+{
+	PADIC_AUX *aux = PadicAux;
+	const fmpz *ux = fmpq_numref(PadicUnit(x)), *uy = fmpq_numref(PadicUnit(y)), *swap;
+	mp_limb_t *d, *dinv, *a, *b, *r, *q;
+	slong n, width, bound;
+	ulong norm;
+	int negative = 0;
+	/* Finite units must be positive; an exact one only nonzero (PadicMul
+	   has removed exact zero). Both must be integers. */
+	if ( !PadicIsReduced(x) || !PadicIsReduced(y)
+	 || (PadicIsExact(x) && PadicIsExact(y))
+	 || !PadicUnitIsInteger(x) || !PadicUnitIsInteger(y)
+	 || (!PadicIsExact(x) && !PadicPositiveIntegerUnit(x))
+	 || (!PadicIsExact(y) && !PadicPositiveIntegerUnit(y)) ) {
+		return(0);
+	}
+	if ( PadicSettings->has_absolute && prec > PadicSettings->absolute ) {
+		prec = PadicSettings->absolute;
+	}
+	if ( PadicSettings->has_relative ) {
+		PadicAddExponent(&bound,val,PadicSettings->relative);
+		if ( prec > bound ) {
+			prec = bound;
+		}
+	}
+	if ( prec <= val || (ulong)prec-(ulong)val > (ulong)INT64_MAX ) {
+		return(0);
+	}
+	width = prec-val;
+	/* Layout of mullimbs: d, dinv (n limbs each), a (n+1), b, r (n), q (2). */
+	if ( aux->mulexponent != width ) {
+		const fmpz *modulus = CachedPadicModulus(BHEAD width);
+		if ( !modulus ) {
+			return(0);
+		}
+		n = (slong)fmpz_size(modulus);
+		aux->mulexponent = -1;
+		if ( 5*n+3 > aux->mulcapacity ) {
+			if ( aux->mullimbs ) {
+				M_free(aux->mullimbs,"PADIC_AUX mullimbs");
+			}
+			aux->mullimbs = Malloc1((5*n+3)*sizeof(mp_limb_t),"PADIC_AUX mullimbs");
+			aux->mulcapacity = 5*n+3;
+		}
+		d = aux->mullimbs;
+		fmpz_get_ui_array(d,n,modulus);
+		if ( n == 1 ) {
+			aux->mulnorm = 0;
+			aux->mulinv = n_preinvert_limb(d[0]);
+		}
+		else {
+			aux->mulnorm = FLINT_BITS-FLINT_BIT_COUNT(d[n-1]);
+			if ( aux->mulnorm ) {
+				mpn_lshift(d,d,n,(unsigned int)aux->mulnorm);
+			}
+			flint_mpn_preinvn(d+n,d,n);
+			aux->mulinv = flint_mpn_preinv1(d[n-1],d[n-2]);
+		}
+		aux->nmullimbs = n;
+		aux->mulexponent = width;
+	}
+	n = aux->nmullimbs;
+	norm = aux->mulnorm;
+	d = aux->mullimbs;
+	dinv = d+n;
+	a = dinv+n;
+	b = a+n+1;
+	r = b+n;
+	q = r+n;
+	/* Only an exact unit can be negative, and at most one operand is exact,
+	   so the scratch integer holds at most one magnitude. */
+	if ( fmpz_sgn(ux) < 0 ) {
+		fmpz_neg(pauxprime,ux);
+		ux = pauxprime;
+		negative = 1;
+	}
+	else if ( fmpz_sgn(uy) < 0 ) {
+		fmpz_neg(pauxprime,uy);
+		uy = pauxprime;
+		negative = 1;
+	}
+	/* Put a one-limb operand, if any, in uy. */
+	if ( fmpz_size(ux) <= 1 && fmpz_size(uy) > 1 ) {
+		swap = ux;
+		ux = uy;
+		uy = swap;
+	}
+	if ( !PadicMulLimbs(a,ux,n,norm,d) ) {
+		return(0);
+	}
+	/* Each branch leaves the residue in a, shifted left by norm like d. */
+	if ( n == 1 ) {
+		if ( !PadicMulLimbs(b,uy,n,norm,d) ) {
+			return(0);
+		}
+		a[0] = n_mulmod2_preinv(a[0],b[0],d[0],aux->mulinv);
+	}
+	else if ( fmpz_size(uy) <= 1 ) {
+		/* a < d and y < 2^FLINT_BITS: one quotient limb; remainder in a. */
+		a[n] = mpn_mul_1(a,a,n,fmpz_get_ui(uy));
+		flint_mpn_divrem_preinv1(q,a,n+1,d,n,aux->mulinv);
+	}
+	else {
+		if ( !PadicMulLimbs(b,uy,n,norm,d) ) {
+			return(0);
+		}
+		/* The result is written to r, apart from both inputs. */
+		flint_mpn_mulmod_preinvn(r,a,b,n,d,dinv,norm);
+		mpn_copyi(a,r,n);
+	}
+	/* The residue is nonzero, so that of a negative product is d minus it. */
+	if ( negative ) {
+		mpn_sub_n(a,d,a,n);
+	}
+	if ( norm ) {
+		mpn_rshift(a,a,n,(unsigned int)norm);
+	}
+	fmpz_set_ui_array(fmpq_numref(PadicUnit(out)),a,n);
+	fmpz_one(fmpq_denref(PadicUnit(out)));
+	PadicVal(out) = val;
+	PadicPrec(out) = prec;
+	PadicExact(out) = 0;
+	PadicReduction(out) = PADIC_REDUCED;
+	return(1);
+}
+/*
+ 		#] PadicMulReduced :
  		#[ PadicMul :
 
 	Multiplies normalized values x and y into scratch value out, which may be
@@ -1893,7 +2096,8 @@ static void PadicAdd(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x, const PADIC_V
 
 	Every operand field is read before out is written, so aliasing is safe;
 	fmpq_mul accepts aliased arguments. Exponent overflow is checked in the
-	order valuation, then the bounds of x and y.
+	order valuation, then the bounds of x and y. Reduced units of which at
+	least one is finite take the modular fast path PadicMulReduced instead.
 
 	Active caps apply after the product and its justified bound are known.
 	Exponent or storage failures terminate through PadicError; the caller packs
@@ -1922,6 +2126,9 @@ static void PadicMul(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x,
 		if ( xexact || other < prec ) {
 			prec = other;
 		}
+	}
+	if ( !(xexact && yexact) && PadicMulReduced(BHEAD out,x,y,val,prec) ) {
+		return;
 	}
 	fmpq_mul(PadicUnit(out),PadicUnit(x),PadicUnit(y));
 	PadicVal(out) = val;
@@ -2094,89 +2301,107 @@ static int AddRatToPadic(PHEAD WORD *outfun, WORD *infun, UWORD *formrat, WORD n
 }
 /*
  		#] AddRatToPadic :
- 		#[ PadicFiniteSmallScale :
+ 		#[ PadicMulSmallRat :
 
-	Fuses a normalized finite p-adic unit with a small canonical fraction.
-	The output is distinct from in and q and owns its FLINT integer. Declining
-	leaves all three values and the worker's modulus cache unchanged.
-	All arithmetic scratch and cache storage remains worker-private.
+	Multiplies the reduced finite p-adic value in by the FORM rational
+	formrat/nrat when it is a one-word fraction a/d, writing the reduced
+	product to out without a FLINT rational or a second p-adic value. out must
+	be distinct from in.
+
+	Accepted inputs; anything else is declined:
+	- in is reduced, finite and nonzero: 0 < u < M with M = p^(N-v), and p
+	  does not divide u;
+	- p fits one word, |nrat| == 3 (FORM pads both halves to the same
+	  length, so each is one word) and d > 1;
+	- p divides neither a nor d, so a/d is a p-adic unit and the product
+	  keeps v and N;
+	- the active caps would leave N unchanged (see PadicApplyCaps);
+	- M is within the size limit (CachedPadicModulus).
+	a/d need not be in lowest terms: a common factor is prime to p and
+	cancels modulo M.
+
+	Method: c = -(a*u)/M mod d makes a*u + c*M divisible by d, and
+	x = (a*u + c*M)/d satisfies d*x = a*u (mod M). For p = 7, M = 49,
+	a/d = 2/9 and u = 10: c = 4 and x = 216/9 = 24, and 9*24 = 20 (mod 49).
+	1/M mod d is cached in the worker's PADIC_AUX for the last width and d.
+
+	Return value:
+	- 1 with out set: same v and N, finite, reduced unit;
+	- 0 if declined. Nothing is changed, so the general path in
+	  MulRatToPadic computes the product and raises any diagnostic.
 */
-static int PadicFiniteSmallScale(PHEAD PADIC_VALUE *out,
-	const PADIC_VALUE *in, const fmpq_t q)
+static int PadicMulSmallRat(PHEAD PADIC_VALUE *out,
+	const PADIC_VALUE *in, const UWORD *formrat, WORD nrat)
 {
 	const slong hi = INT64_MAX;
-	slong signed_a, width;
-	ulong a, d, p, r, c, unsigned_width;
-	const fmpz *modulus;
-	if ( PadicIsExact(in) || PadicVal(in) >= PadicPrec(in)
-	 || fmpz_sgn(fmpq_numref(PadicUnit(in))) <= 0
-	 || !PadicUnitIsInteger(in) ) {
+	const fmpz *u = fmpq_numref(PadicUnit(in)), *M;
+	fmpz *x = fmpq_numref(PadicUnit(out));
+	ulong a, d, p, r, c;
+	slong width;
+	if ( PadicIsExact(in) || !PadicIsReduced(in) || PadicVal(in) >= PadicPrec(in)
+	 || !PadicSettings->wordprime || ( nrat != 3 && nrat != -3 ) ) {
 		return(0);
 	}
-	/* The initial PadicReduce(in,0) established 0 < u < p^(N-v) and p does
-	   not divide u. A canonical p-unit fraction cannot change its valuation. */
-	if ( fmpq_is_zero(q) || !PadicSettings->wordprime
-	 || fmpz_cmp_si(fmpq_numref(q),-WORD_MAX_VALUE) < 0
-	 || fmpz_cmp_ui(fmpq_numref(q),WORD_MAX_VALUE) > 0
-	 || fmpz_cmp_ui(fmpq_denref(q),2) < 0
-	 || fmpz_cmp_ui(fmpq_denref(q),WORD_MAX_VALUE) > 0 ) {
-		return(0);
-	}
-	signed_a = fmpz_get_si(fmpq_numref(q));
-	a = signed_a < 0 ? (ulong)(-signed_a) : (ulong)signed_a;
-	d = fmpz_get_ui(fmpq_denref(q));
+	a = (ulong)formrat[0];
+	d = (ulong)formrat[1];
 	p = (ulong)PadicSettings->wordprime;
-	if ( a % p == 0 || d % p == 0 ) {
+	if ( d < 2 || a % p == 0 || d % p == 0 ) {
 		return(0);
 	}
-	unsigned_width = (ulong)PadicPrec(in)-(ulong)PadicVal(in);
-	if ( unsigned_width > (ulong)hi ) {
+	/* Where PadicSubExponent(N,v) would stop the run, decline: the general
+	   path caps N first and reports its own failure. */
+	if ( PadicVal(in) < 0 && PadicPrec(in) > hi+PadicVal(in) ) {
 		return(0);
 	}
-	width = (slong)unsigned_width;
-	/* Preserve mandatory v+R range checks even if the stored bound is below
-	   the relative cap. Overflow or changed caps must use the existing path. */
-	if ( (PadicSettings->has_absolute && PadicPrec(in) > PadicSettings->absolute)
-	 || (PadicSettings->has_relative && (PadicVal(in) > hi-PadicSettings->relative
-		|| unsigned_width > (ulong)PadicSettings->relative)) ) {
+	width = PadicPrec(in)-PadicVal(in);
+	/* Decline whenever PadicApplyCaps would change N or raise its v+R
+	   range error, so the result needs no capping. */
+	if ( PadicSettings->has_absolute && PadicPrec(in) > PadicSettings->absolute ) {
 		return(0);
 	}
-	/* If d divides u, legacy rational cancellation can remove the denominator
-	   and avoid allocating a modulus. Reuse an existing power in that case;
-	   otherwise decline before any allocation. If d does not divide u, the
-	   reduced denominator is >1 because gcd(a,d)=1, so legacy reduction must
-	   request this same checked power. No new size failure is introduced. */
-	if ( PadicAux->modulus_exponent != width
-	 && fmpz_fdiv_ui(fmpq_numref(PadicUnit(in)),d) == 0 ) {
+	if ( PadicSettings->has_relative && ( PadicVal(in) > hi-PadicSettings->relative
+	 || width > PadicSettings->relative ) ) {
 		return(0);
 	}
-	modulus = CachedPadicModulus(BHEAD width);
-	if ( !modulus ) {
+	/* If d divides u the general path cancels d and never needs M; do not
+	   compute a new power for it. */
+	if ( PadicAux->modulus_exponent != width && fmpz_fdiv_ui(u,d) == 0 ) {
 		return(0);
 	}
+	M = CachedPadicModulus(BHEAD width);
+	if ( !M ) {
+		return(0);
+	}
+	if ( PadicAux->scaleexponent != width || PadicAux->scaled != d ) {
+		PadicAux->scaleinv = n_invmod(fmpz_fdiv_ui(M,d),d);
+		PadicAux->scaleexponent = width;
+		PadicAux->scaled = d;
+	}
+	/* 0 < a*u < a*M and 0 <= c < d, so 0 < x < 2M when a < d. */
+	fmpz_mul_ui(x,u,a);
+	r = fmpz_fdiv_ui(x,d);
+	c = r ? d-n_mulmod2(r,PadicAux->scaleinv,d) : 0;
+	fmpz_addmul_ui(x,M,c);
+	fmpz_divexact_ui(x,x,d);
+	if ( a >= d ) {
+		fmpz_mod(x,x,M);
+	}
+	else if ( fmpz_cmp(x,M) >= 0 ) {
+		fmpz_sub(x,x,M);
+	}
+	/* x is u times a p-adic unit, so 0 < x < M and M-x is -x mod M. */
+	if ( nrat < 0 ) {
+		fmpz_sub(x,M,x);
+	}
+	fmpz_one(fmpq_denref(PadicUnit(out)));
 	PadicVal(out) = PadicVal(in);
 	PadicPrec(out) = PadicPrec(in);
 	PadicExact(out) = 0;
-	fmpz_mul_si(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(in)),signed_a);
-	/* gcd(d,p)=1 makes M=p^width invertible modulo d. Choose c in [0,d)
-	   with n+c*M divisible by d, obtaining the same residue as n/d modulo M
-	   without preparing another PADIC_VALUE or a general rational product. */
-	r = fmpz_fdiv_ui(fmpq_numref(PadicUnit(out)),d);
-	c = r ? d-n_mulmod2(r,n_invmod(fmpz_fdiv_ui(modulus,d),d),d) : 0;
-	fmpz_addmul_ui(fmpq_numref(PadicUnit(out)),modulus,c);
-	fmpz_divexact_ui(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(out)),d);
-	fmpz_one(fmpq_denref(PadicUnit(out)));
-	fmpz_mod(fmpq_numref(PadicUnit(out)),fmpq_numref(PadicUnit(out)),modulus);
-	/* In fact p does not divide a*u/d, so this residue cannot vanish.
-	   Retaining the normal finite-zero convention is harmless defensively. */
-	if ( PadicUnitIsZero(out) ) {
-		PadicVal(out) = PadicPrec(out);
-	}
 	PadicReduction(out) = PADIC_REDUCED;
 	return(1);
 }
 /*
- 		#] PadicFiniteSmallScale :
+ 		#] PadicMulSmallRat :
  		#[ MulRatToPadic :
 
 	Multiplies the padic_ function infun by the ordinary FORM rational in formrat.
@@ -2205,10 +2430,11 @@ int MulRatToPadic(PHEAD WORD *outfun, WORD *infun, UWORD *formrat, WORD nrat)
 		in = PadicProduct(BHEAD0);
 	}
 	PadicReduce(BHEAD in,0);
-	FormRatToFmpq(pauxq1,formrat,nrat);
-	if ( PadicFiniteSmallScale(BHEAD paux3,in,pauxq1) ) {
+	/* The fused path reads formrat itself; convert only when it declines. */
+	if ( PadicMulSmallRat(BHEAD paux3,in,formrat,nrat) ) {
 		return(PadicResult(outfun,paux3));
 	}
+	FormRatToFmpq(pauxq1,formrat,nrat);
 	PadicSetRational(paux2,pauxq1);
 	PadicMul(BHEAD paux3,in,paux2);
 	return(PadicResult(outfun,paux3));
