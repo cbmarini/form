@@ -173,6 +173,7 @@ static void PadicError(int error) NORETURN;
 static inline void PadicReduce(PHEAD PADIC_VALUE *out, int caps);
 static const fmpz *CachedPadicModulus(PHEAD slong exponent);
 static void PadicAdd(PHEAD PADIC_VALUE *out, const PADIC_VALUE *in1, const PADIC_VALUE *in2);
+static void PadicMulSi(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x, slong c);
 static int AddPadic(PHEAD WORD *outfun, WORD *in1, WORD *in2);
 static int AddRatToPadic(PHEAD WORD *outfun, WORD *infun, UWORD *formrat, WORD nrat);
 static inline void PadicReduceGeneral(PHEAD PADIC_VALUE *out, int caps);
@@ -552,8 +553,16 @@ static inline WORD PadicStateToControl(const PADIC_VALUE *in)
 	PadicReduce(...,0)      none                      stored precision and
 	                                                  exactness are kept
 	PadicAdd                padic_radix_add           as in the rules above
-	(not used)              padic_radix_sub, _neg     no call site
+	PadicNeg                padic_radix_neg           as in the rules above;
+	                                                  the caps apply to the
+	                                                  negation as to a new
+	                                                  result
+	(not used)              padic_radix_sub           no call site
 	PadicMul                padic_radix_mul           as in the rules above
+	PadicMulSi              padic_radix_mul_si        as in the rules above;
+	                        (FLINT main only)         not in FLINT 3.6.0;
+	                                                  _ui and _fmpz have no
+	                                                  call site
 	PadicDiv                padic_radix_div           as in the rules above
 	PadicInv                padic_radix_inv           as in the rules above;
 	                                                  InvPadic, the packed
@@ -567,10 +576,11 @@ static inline WORD PadicStateToControl(const PADIC_VALUE *in)
 	                                                  fold): a FORM rational
 	                                                  as exact a*p^v and d;
 	                                                  FLINT lacks rationals
-	PadicMulSmallRat        padic_radix_mul_si, _ui,  FORM-only extension
-	                        _fmpz (FLINT main only)   (rational extensions
+	PadicMulSmallRat        none                      FORM-only extension
+	                                                  (rational extensions
 	                                                  fold): FLINT has
 	                                                  integer scalars only
+	                                                  (PadicMulSi)
 	PrintPadic              padic_radix_write         FORM owns its series
 	                                                  format: FormatPadicSeries
 	                                                  writes the series of the
@@ -1103,6 +1113,62 @@ static void PadicAdd(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x, const PADIC_V
 }
 /*
  		#] PadicAdd :
+ 		#[ PadicNeg :
+
+	Negates the normalized value x into scratch value out, which may be x.
+	The negation is a new result, the product of x with the exact -1: v and
+	N are kept, and then the active caps apply as in PadicApplyCaps.
+
+	A reduced finite x with a positive unit u takes the fast path. With N'
+	the capped bound and M = p^(N'-v), the unit of -x is M-r, where r is the
+	residue of u modulo M: r = u when the caps keep N, because a reduced
+	unit is below p^(N-v), and r = u mod M when caps lowered since x was
+	stored cut N. r is nonzero, because p does not divide u. For p = 7,
+	v = 0, N = 2 and u = 10: M = 49, and -x = 39 + O(7^2).
+
+	Only a nonzero reduced finite unit takes the form M-r. The exact zero, a
+	zero ball and exact values, and caps that leave no digits, an
+	unrepresentable width or a modulus beyond the size limit, take the
+	general path of PadicMulSi with c = -1 instead, which raises any size
+	or range diagnostic. The fast path checks v+R of the relative cap first,
+	in the same order as the general path, and uses the borrowed modulus
+	before any other power is requested.
+*/
+static void PadicNeg(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x)
+{
+	const fmpz *M;
+	slong val = PadicVal(x), prec = PadicPrec(x), bound;
+	if ( !PadicIsExact(x) && PadicIsReduced(x) && PadicPositiveIntegerUnit(x) ) {
+		if ( PadicSettings->has_absolute && prec > PadicSettings->absolute ) {
+			prec = PadicSettings->absolute;
+		}
+		if ( PadicSettings->has_relative ) {
+			PadicAddExponent(&bound,val,PadicSettings->relative);
+			if ( prec > bound ) {
+				prec = bound;
+			}
+		}
+		M = prec > val && (ulong)prec-(ulong)val <= (ulong)INT64_MAX
+			? CachedPadicModulus(BHEAD prec-val) : NULL;
+		if ( M ) {
+			if ( fmpz_cmp(PadicUnit(x),M) >= 0 ) {
+				fmpz_mod(PadicUnit(out),PadicUnit(x),M);
+				fmpz_sub(PadicUnit(out),M,PadicUnit(out));
+			}
+			else {
+				fmpz_sub(PadicUnit(out),M,PadicUnit(x));
+			}
+			PadicVal(out) = val;
+			PadicPrec(out) = prec;
+			PadicExact(out) = 0;
+			PadicReduction(out) = PADIC_REDUCED;
+			return;
+		}
+	}
+	PadicMulSi(BHEAD out,x,-1);
+}
+/*
+ 		#] PadicNeg :
  		#[ PadicMulLimbs :
 
 	Loads the positive integer u into the n limbs at out, shifted left by norm
@@ -1260,11 +1326,12 @@ static inline int PadicMulModular(PHEAD PADIC_VALUE *out, const fmpz *u1,
  		#[ PadicMulReduced :
 
 	Fast path of PadicMul for two reduced values with nonzero units, at least
-	one of them finite: the common product of stored coefficients. A finite
+	one of them finite: the common product of stored coefficients. PadicMulSi
+	uses it for a stored coefficient times an integer. A finite
 	reduced unit is a positive integer below p^(N-v), an exact one a nonzero
 	integer; neither is divisible by p. The product is therefore finite, its
 	unit is again a p-adic unit and it cannot be a zero ball or gain valuation.
-	val and prec are PadicMul's checked valuation and justified bound.
+	val and prec are the caller's checked valuation and justified bound.
 
 	The active caps are applied to prec exactly as PadicApplyCaps does for a
 	finite nonzero value, including its v+R range check. With width =
@@ -1385,6 +1452,82 @@ static void PadicMul(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x,
 }
 /*
  		#] PadicMul :
+ 		#[ PadicMulSi :
+
+	Multiplies the normalized value x by the signed integer c into scratch
+	value out, which may be x. The product is a new result, the product of
+	x with the exact value c that PadicMulUncapped and PadicReduce(...,1)
+	form, without making c a FORM rational: c = p^k*m, where p does not
+	divide m, shifts the valuation and a finite bound of x by k, and the
+	unit becomes u*m with the sign of c. Then the active caps apply: an
+	exact product stays exact only if it fits them, and a zero ball keeps
+	v = N with its shifted bound, which only an absolute cap can lower.
+	c = 0 or an exact-zero x gives the exact zero. For p = 7 and an
+	absolute cap of 4 or more, c = -98 = -2*7^2 multiplies 3 + O(7^2) to
+	1*7^2 + 6*7^3 + O(7^4), since -6 = 43 = 1 + 6*7 (mod 7^2).
+
+	A reduced finite x with a positive unit takes the modular fast path of
+	PadicMul (PadicMulReduced) with the exact factor sign(c)*m*p^k, which
+	is a small FLINT integer for the one-word c of MulRatToPadic. The
+	residue of u*m modulo the capped M = p^(N'-v') then costs one product
+	with a single limb and one division step with the cached inverse of M
+	(one modular multiplication when M is a single limb). When it declines,
+	the product is formed and reduced as any new result. Both give the same
+	residue, bound, valuation and state.
+
+	A prime above one limb cannot divide |c|, which fits one. The valuation,
+	then the finite bound, is checked as in PadicMulUncapped; the caps and
+	the reduction then check v+R and the size of the modulus, as for any new
+	result. Failures emit the range or size diagnostic and terminate.
+*/
+static void PadicMulSi(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x, slong c)
+{
+	PADIC_VALUE y;
+	ulong m = c < 0 ? -(ulong)c : (ulong)c, p = (ulong)PadicSettings->wordprime;
+	slong k = 0, val, prec = 0;
+	int exact = PadicIsExact(x), normalized = PadicIsNormalized(x), done;
+	if ( c == 0 || PadicIsExactZero(x) ) {
+		PadicZero(out);
+		return;
+	}
+	if ( !p && fmpz_abs_fits_ui(PadicPrime) ) {
+		p = fmpz_get_ui(PadicPrime);
+	}
+	while ( p && m % p == 0 ) {
+		m /= p;
+		k++;
+	}
+	PadicAddExponent(&val,PadicVal(x),k);
+	if ( !exact ) {
+		PadicAddExponent(&prec,PadicPrec(x),k);
+	}
+	if ( !exact && PadicIsReduced(x) ) {
+		PadicInit(&y);
+		fmpz_set_ui(PadicUnit(&y),m);
+		if ( c < 0 ) {
+			fmpz_neg(PadicUnit(&y),PadicUnit(&y));
+		}
+		PadicVal(&y) = k;
+		PadicReduction(&y) = PADIC_REDUCED;
+		done = PadicMulReduced(BHEAD out,x,&y,val,prec);
+		PadicClear(&y);
+		if ( done ) {
+			return;
+		}
+	}
+	fmpz_mul_ui(PadicUnit(out),PadicUnit(x),m);
+	if ( c < 0 ) {
+		fmpz_neg(PadicUnit(out),PadicUnit(out));
+	}
+	PadicVal(out) = val;
+	PadicPrec(out) = prec;
+	PadicExact(out) = exact;
+	/* A zero ball keeps v = N; a product of p-adic units stays normalized. */
+	PadicReduction(out) = !PadicUnitIsZero(out) && normalized ? PADIC_NORMALIZED : PADIC_UNKNOWN;
+	PadicReduce(BHEAD out,1);
+}
+/*
+ 		#] PadicMulSi :
  		#[ PadicDivWord :
 
 	Sets out to u/d modulo M = p^width, for an integer u and a one-word
@@ -3051,8 +3194,11 @@ static int AddRatToPadic(PHEAD WORD *outfun, WORD *infun, UWORD *formrat, WORD n
 	nrat is the signed length of the FORM coefficient encoding.
 	Normalize uses this for a term with both coefficient forms. The rational
 	stays exact through reduction; its valuation shifts the input error bound.
-	A rational q = a/d other than a one-word fraction (PadicMulSmallRat)
-	multiplies by a without caps and then divides by d (PadicSetFormRat).
+	A one-word integer c (|nrat| == 3 and denominator 1) needs no rational:
+	PadicNeg negates for c = -1 and PadicMulSi scales by any other c. A
+	one-word fraction takes PadicMulSmallRat. Any other rational q = a/d,
+	including a longer integer, multiplies by a without caps and then
+	divides by d (PadicSetFormRat).
 	The context must be active. infun must be recognized with its prime
 	checked, or NULL for Normalize's running product (MulPadicProduct).
 	New results use the active caps and mode.
@@ -3075,6 +3221,16 @@ int MulRatToPadic(PHEAD WORD *outfun, WORD *infun, UWORD *formrat, WORD nrat)
 		in = PadicProduct(BHEAD0);
 	}
 	PadicReduce(BHEAD in,0);
+	/* FORM stores the integer c as formrat[0] over formrat[1] = 1. */
+	if ( ( nrat == 3 || nrat == -3 ) && formrat[1] == 1 ) {
+		if ( nrat < 0 && formrat[0] == 1 ) {
+			PadicNeg(BHEAD paux3,in);
+		}
+		else {
+			PadicMulSi(BHEAD paux3,in,nrat < 0 ? -(slong)formrat[0] : (slong)formrat[0]);
+		}
+		return(PadicResult(outfun,paux3));
+	}
 	/* The fused path reads formrat itself; convert only when it declines. */
 	if ( PadicMulSmallRat(BHEAD paux3,in,formrat,nrat) ) {
 		return(PadicResult(outfun,paux3));
