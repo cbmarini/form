@@ -43,8 +43,8 @@
 #include <string.h>
 
 /*
- * FLINT's padic mpq conversion API requires gmp.h to be included before
- * flint headers.
+ * gmp.h provides the mpn functions used by PadicMulReduced. FLINT declares
+ * its own GMP-dependent functions only when gmp.h precedes its headers.
  */
 #include <gmp.h>
 #if defined(WINDOWS)
@@ -57,7 +57,6 @@
 #include <flint/fmpz.h>
 #include <flint/fmpq.h>
 #include <flint/mpn_extras.h>
-#include <flint/padic.h>
 #include <flint/ulong_extras.h>
 
 #if defined(WINDOWS)
@@ -87,7 +86,6 @@ STATIC_ASSERT(FLINT_BITS == 64);
 #define PadicPrecision         AC.activePadicPrecision
 #define ActivePadicContext     AC.activePadicContext
 typedef struct PADIC_SETTINGS_ {
-	padic_ctx_t flint;     /* Used only by PrintPadic (padic_get_str) */
 	fmpz_t prime;          /* The active prime */
 	LONG absolute, relative;
 	int has_absolute, has_relative, discard;
@@ -96,7 +94,6 @@ typedef struct PADIC_SETTINGS_ {
 	WORD *primewords;      /* Packed long prime (after this struct) or NULL */
 } PADIC_SETTINGS;
 #define PadicSettings ((PADIC_SETTINGS *)(ActivePadicContext))
-#define PadicContext (PadicSettings->flint)
 #define PadicPrime (PadicSettings->prime)
 
 /* Only the p-adic consumer interprets the first payload limb as control. */
@@ -137,7 +134,6 @@ typedef struct PADIC_AUX_ {
 		GMP/FLINT temporaries thread-local.
 	*/
 	PADIC_VALUE p1, p2, p3;
-	padic_t display;
 	fmpq_t q1;
 	fmpz_t prime, modulus;
 	slong modulus_exponent;
@@ -566,9 +562,10 @@ static inline WORD PadicStateToControl(const PADIC_VALUE *in)
 	                                                  fold): FLINT has
 	                                                  integer scalars only
 	PrintPadic              padic_radix_write         FORM owns its series
-	                                                  format; it still uses
-	                                                  padic.h's padic_get_str
-	                                                  until S04
+	                                                  format: FormatPadicSeries
+	                                                  writes the series of the
+	                                                  former padic.h
+	                                                  padic_get_str
 
  		#] FLINT mapping :
  		#[ PadicError :
@@ -1638,8 +1635,8 @@ static int PadicMulSmallRat(PHEAD PADIC_VALUE *out,
   	#[ Context and scratch storage :
  		#[ InitPadicAux :
 
-	Initializes one worker's rational units, display value, modulus cache and
-	the product and scaling caches.
+	Initializes one worker's rational units, modulus cache and the product
+	and scaling caches.
 	Initialize scalar fields too: scratch reuse must never inherit knowledge.
 	Each value carries its own precision, and powers are allocated only when
 	requested. Normalize's products start empty.
@@ -1656,7 +1653,6 @@ static void InitPadicAux(PADIC_AUX *aux)
 	PadicInit(&aux->p1);
 	PadicInit(&aux->p2);
 	PadicInit(&aux->p3);
-	padic_init(aux->display);
 	fmpq_init(aux->q1);
 	fmpz_init(aux->prime);
 	fmpz_init(aux->modulus);
@@ -1684,7 +1680,6 @@ static void ClearSinglePadicAux(PADIC_AUX *aux)
 	PadicClear(&aux->p1);
 	PadicClear(&aux->p2);
 	PadicClear(&aux->p3);
-	padic_clear(aux->display);
 	fmpq_clear(aux->q1);
 	fmpz_clear(aux->prime);
 	fmpz_clear(aux->modulus);
@@ -1814,7 +1809,6 @@ int StartPadicSystem(UBYTE *p, int hasA, LONG absolute, int hasR, LONG relative,
 		   Releasing the settings releases these words too. */
 		words = fmpz_cmp_ui(prime,WORD_MAX_VALUE) > 0 ? 2*fmpz_size(prime) : 0;
 		settings = Malloc1(sizeof(PADIC_SETTINGS)+words*sizeof(WORD),"PadicContext");
-		padic_ctx_init(settings->flint,prime,0,0,PADIC_SERIES);
 		fmpz_init_set(settings->prime,prime);
 		settings->wordprime = words ? 0 : (WORD)fmpz_get_si(prime);
 		settings->primewords = words ? (WORD *)(settings+1) : NULL;
@@ -1862,14 +1856,13 @@ int SetPadicMode(int discard)
 
 	Releases all runtime state associated with p-adic arithmetic, including:
 	- per-thread aux buffers,
-	- the FLINT context and the active prime,
+	- the active prime,
 	- cached print buffer AO.padicspace.
 */
 void ClearPadicSystem(void)
 {
 	ClearPadicAux();
 	if ( PadicActive ) {
-		padic_ctx_clear(PadicContext);
 		fmpz_clear(PadicPrime);
 	}
 	if ( ActivePadicContext ) {
@@ -3312,6 +3305,106 @@ static int AllocatePadicPrintBuffer(LONG ncoeffs, const fmpz_t prime, LONG maxex
 }
 /*
  		#] AllocatePadicPrintBuffer :
+ 		#[ AppendPadicText :
+
+	Appends len bytes of text at position *pos of out, a buffer of size >= 1
+	bytes, and advances *pos. One byte stays free for the final zero, which
+	the caller writes: text that does not fit before it is dropped, exactly
+	as snprintf drops it. *pos never exceeds size-1.
+*/
+static void AppendPadicText(char *out, size_t size, size_t *pos, const char *text, size_t len)
+{
+	size_t room = size-1-*pos;
+	if ( len > room ) {
+		len = room;
+	}
+	memcpy(out+*pos,text,len);
+	*pos += len;
+}
+/*
+ 		#] AppendPadicText :
+ 		#[ FormatPadicSeries :
+
+	Writes the readable form "(series+O(p^N))" of a finite nonzero p-adic
+	value u*p^v + O(p^N) to out, a buffer of size >= 1 bytes, and terminates
+	it. u is the integer unit, only read; p is the prime and prime its
+	decimal string.
+
+	The series repeats, byte for byte, what FLINT 3.6.0's padic_get_str
+	wrote in PADIC_SERIES mode (src/padic/get_str.c), which FORM used before:
+	- the base-p digits d_j of u, j = 0, 1, ..., come from a copy x of u as
+	  d = x mod p, then x = (x-d)/p by exact division, as in FLINT, and are
+	  written from the lowest exponent upward;
+	- a digit at exponent j+v = 0 is written alone as "d"; every other digit
+	  as "d*p^e" with e = j+v in decimal, also when e is 1 or negative
+	  ("2*7^-1 + 1 + 6*7^1");
+	- zero digits are omitted, and a digit 1 keeps its factor ("1*7^3");
+	- every written digit with j >= 1 is preceded by " + ", even when no
+	  term precedes it. That happens only for a unit divisible by p, which a
+	  reduced FORM value never has, but the rule is kept as FLINT has it.
+	The suffix "+O(p^N))" and the leading "(" are those PrintPadic added
+	with snprintf. Bytes beyond size-1 are dropped as snprintf dropped them
+	(AppendPadicText), so even a buffer smaller than the string gives the
+	former bytes. AllocatePadicPrintBuffer sizes the buffer from the digit
+	count of u, the prime's length and the longest exponent.
+
+	Each digit costs a pass over x, so a unit of n digits costs O(n^2) word
+	operations, as it did in FLINT; the exact division is cheaper than a
+	floor division with remainder. Exponents j+v stay within [v, N) for a
+	reduced unit, so they cannot overflow.
+
+	Return value:
+	- 1 when the string was written,
+	- 0 if u is not positive: zero balls are formatted by PrintPadic, and
+	  FLINT's digit loop would not end for a negative unit, which a reduced
+	  value never has. out is then left unchanged.
+*/
+static int FormatPadicSeries(char *out, size_t size, const fmpz *u, slong v, slong N,
+	const fmpz *p, const char *prime)
+{
+	fmpz_t x, d;
+	char *digit, number[32];
+	size_t pos = 0, nprime = strlen(prime);
+	slong j;
+	if ( fmpz_sgn(u) <= 0 ) {
+		return(0);
+	}
+	/* A digit is below p, so it has at most the decimal length of p. */
+	digit = (char *)flint_malloc(fmpz_sizeinbase(p,10)+2);
+	fmpz_init_set(x,u);
+	fmpz_init(d);
+	AppendPadicText(out,size,&pos,"(",1);
+	for ( j = 0; !fmpz_is_zero(x); j++ ) {
+		fmpz_mod(d,x,p);
+		fmpz_sub(x,x,d);
+		fmpz_divexact(x,x,p);
+		if ( fmpz_is_zero(d) ) {
+			continue;
+		}
+		if ( j > 0 ) {
+			AppendPadicText(out,size,&pos," + ",3);
+		}
+		fmpz_get_str(digit,10,d);
+		AppendPadicText(out,size,&pos,digit,strlen(digit));
+		if ( j+v != 0 ) {
+			AppendPadicText(out,size,&pos,"*",1);
+			AppendPadicText(out,size,&pos,prime,nprime);
+			snprintf(number,sizeof(number),"^%lld",(long long)(j+v));
+			AppendPadicText(out,size,&pos,number,strlen(number));
+		}
+	}
+	AppendPadicText(out,size,&pos,"+O(",3);
+	AppendPadicText(out,size,&pos,prime,nprime);
+	snprintf(number,sizeof(number),"^%lld))",(long long)N);
+	AppendPadicText(out,size,&pos,number,strlen(number));
+	out[pos] = 0;
+	fmpz_clear(d);
+	fmpz_clear(x);
+	flint_free(digit);
+	return(1);
+}
+/*
+ 		#] FormatPadicSeries :
  		#[ PrintPadic :
 
 	Formats a padic_ function for readable output in AO.padicspace:
@@ -3327,7 +3420,7 @@ static int AllocatePadicPrintBuffer(LONG ncoeffs, const fmpz_t prime, LONG maxex
 int PrintPadic(WORD *fun)
 {
 	GETIDENTITY
-	char *prime, *unit, *series;
+	char *prime, *unit;
 	LONG count;
 	slong width;
 	int status;
@@ -3362,21 +3455,14 @@ int PrintPadic(WORD *fun)
 			flint_free(prime);
 			PadicError(status);
 		}
-		padic_prec(PadicAux->display) = PadicGetPrec(paux1);
-		padic_val(PadicAux->display) = PadicUnitIsZero(paux1) ? 0 : PadicGetVal(paux1);
-		fmpz_set(padic_unit(PadicAux->display),PadicGetUnit(paux1));
-		series = padic_get_str(NULL,PadicAux->display,PadicContext);
-		if ( !series ) {
-			flint_free(prime);
-			return(0);
-		}
 		if ( PadicUnitIsZero(paux1) ) {
 			snprintf((char *)AO.padicspace,(size_t)AO.padicsize,"(O(%s^%lld))",prime,(long long)PadicGetPrec(paux1));
 		}
-		else {
-			snprintf((char *)AO.padicspace,(size_t)AO.padicsize,"(%s+O(%s^%lld))",series,prime,(long long)PadicGetPrec(paux1));
+		else if ( !FormatPadicSeries((char *)AO.padicspace,(size_t)AO.padicsize,PadicGetUnit(paux1),
+				PadicGetVal(paux1),PadicGetPrec(paux1),PadicPrime,prime) ) {
+			flint_free(prime);
+			return(0);
 		}
-		flint_free(series);
 	}
 	flint_free(prime);
 	return((int)strlen((char *)AO.padicspace));
