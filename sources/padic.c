@@ -269,8 +269,308 @@ static void PadicCopy(PADIC_VALUE *out, const PADIC_VALUE *in)
 }
 /*
  		#] PadicCopy :
+ 		#[ PadicGetVal :
+
+	Returns the valuation v of value; it cannot be assigned through this
+	accessor. For a finite zero ball v equals N, for exact zero it is 0.
+	Code outside the Value interface and Value arithmetic folds reads the
+	fields of a PADIC_VALUE only through these accessors (FR-API-2).
+*/
+static inline slong PadicGetVal(const PADIC_VALUE *value)
+{
+	return(PadicVal(value));
+}
+/*
+ 		#] PadicGetVal :
+ 		#[ PadicGetPrec :
+
+	Returns the absolute precision bound N of a finite value. The field is
+	unused for an exact value; unpacking an exact value sets it to 0.
+*/
+static inline slong PadicGetPrec(const PADIC_VALUE *value)
+{
+	return(PadicPrec(value));
+}
+/*
+ 		#] PadicGetPrec :
+ 		#[ PadicGetUnit :
+
+	Returns the integer unit of value as a borrowed, read-only FLINT integer.
+	The unit must be an integer (PadicUnitIsInteger), as every decoded and
+	reduced stored value is. The pointer refers to value's own storage: it
+	must not be kept across a call that writes value, and it must not be
+	given to a function that writes its argument.
+*/
+static inline const fmpz *PadicGetUnit(const PADIC_VALUE *value)
+{
+	return(fmpq_numref(PadicUnit(value)));
+}
+/*
+ 		#] PadicGetUnit :
+ 		#[ PadicInit :
+
+	Initializes the FLINT storage of value and sets it to an exact zero
+	whose reduction state is unknown, so a reused record never inherits
+	knowledge. Every initialized value must be released with PadicClear.
+	A record may be moved bytewise between initialization and clearing,
+	because its FLINT integers move with their storage.
+*/
+static inline void PadicInit(PADIC_VALUE *value)
+{
+	fmpq_init(PadicUnit(value));
+	PadicVal(value) = PadicPrec(value) = 0;
+	PadicExact(value) = 1;
+	PadicReduction(value) = PADIC_UNKNOWN;
+}
+/*
+ 		#] PadicInit :
+ 		#[ PadicClear :
+
+	Releases the FLINT storage of a value initialized by PadicInit.
+	The caller owns the record itself.
+*/
+static inline void PadicClear(PADIC_VALUE *value)
+{
+	fmpq_clear(PadicUnit(value));
+}
+/*
+ 		#] PadicClear :
+ 		#[ PadicZero :
+
+	Sets out to the exact zero, which is fully reduced. The finite zero
+	ball O(p^N) is a different value and is made only by reduction.
+*/
+static inline void PadicZero(PADIC_VALUE *out)
+{
+	fmpq_zero(PadicUnit(out));
+	PadicExact(out) = 1;
+	PadicVal(out) = PadicPrec(out) = 0;
+	PadicReduction(out) = PADIC_REDUCED;
+}
+/*
+ 		#] PadicZero :
+ 		#[ PadicOne :
+
+	Sets out to the exact one, which is fully reduced.
+*/
+static inline void PadicOne(PADIC_VALUE *out)
+{
+	fmpq_one(PadicUnit(out));
+	PadicVal(out) = PadicPrec(out) = 0;
+	PadicExact(out) = 1;
+	PadicReduction(out) = PADIC_REDUCED;
+}
+/*
+ 		#] PadicOne :
+ 		#[ PadicSetStoredFields :
+
+	Sets the valuation, precision bound and exactness that a padic_ function
+	stores. N is unused for an exact value; callers pass 0. The reduction
+	state becomes unknown, because ordinary numbers and text assert no facts;
+	PadicStateFromControl imports the facts of a packed unit afterwards.
+	The unit is set separately (PadicSetUnitSi, PadicSetUnitWords).
+*/
+static inline void PadicSetStoredFields(PADIC_VALUE *out, slong v, slong N, int exact)
+{
+	PadicExact(out) = exact;
+	PadicReduction(out) = PADIC_UNKNOWN;
+	PadicVal(out) = v;
+	PadicPrec(out) = N;
+}
+/*
+ 		#] PadicSetStoredFields :
+ 		#[ PadicSetReducedUnit :
+
+	Makes out the finite value unit*p^v + O(p^N) and marks it fully reduced.
+	The caller has proven the reduction: 0 < unit < p^(N-v) and p does not
+	divide unit. The integer is taken by swapping, without copying its digits:
+	afterwards unit holds out's previous integer, which the caller treats as
+	scratch. unit must not be storage of out.
+*/
+static inline void PadicSetReducedUnit(PADIC_VALUE *out, fmpz_t unit, slong v, slong N)
+{
+	fmpz_swap(fmpq_numref(PadicUnit(out)),unit);
+	fmpz_one(fmpq_denref(PadicUnit(out)));
+	PadicVal(out) = v;
+	PadicPrec(out) = N;
+	PadicExact(out) = 0;
+	PadicReduction(out) = PADIC_REDUCED;
+}
+/*
+ 		#] PadicSetReducedUnit :
+ 		#[ PadicSetUnitSi :
+
+	Sets the unit of out to the signed integer u. The other fields and the
+	reduction state are left to the caller.
+*/
+static inline void PadicSetUnitSi(PADIC_VALUE *out, slong u)
+{
+	fmpz_set_si(fmpq_numref(PadicUnit(out)),u);
+	fmpz_one(fmpq_denref(PadicUnit(out)));
+}
+/*
+ 		#] PadicSetUnitSi :
+ 		#[ PadicSetUnitWords :
+
+	Sets the unit of out to the FORM integer of |count| words at in, whose
+	sign is that of count (SetPadicInteger). The other fields and the
+	reduction state are left to the caller.
+*/
+static inline void PadicSetUnitWords(PADIC_VALUE *out, UWORD *in, WORD count)
+{
+	SetPadicInteger(fmpq_numref(PadicUnit(out)),in,count);
+	fmpz_one(fmpq_denref(PadicUnit(out)));
+}
+/*
+ 		#] PadicSetUnitWords :
+ 		#[ PadicGetUnitWords :
+
+	Writes the nonzero integer unit of in as FORM words to out and returns
+	their signed count (GetPadicInteger). Like the shared conversion, it may
+	replace a negative unit by its magnitude, so in is only packed or read
+	for its magnitude afterwards. The caller provides the space.
+*/
+static inline WORD PadicGetUnitWords(PADIC_VALUE *in, WORD *out)
+{
+	return(GetPadicInteger(fmpq_numref(PadicUnit(in)),out));
+}
+/*
+ 		#] PadicGetUnitWords :
+ 		#[ PadicStateFromControl :
+
+	Imports the reduction state from the control limb of a packed unit.
+	The sign bit is not part of the state.
+*/
+static inline void PadicStateFromControl(PADIC_VALUE *out, WORD control)
+{
+	PadicReduction(out) = control & PADIC_STATE_MASK;
+}
+/*
+ 		#] PadicStateFromControl :
+ 		#[ PadicStateToControl :
+
+	Returns the control-limb bits that record the reduction state of in.
+	The packer adds the sign bit of the unit.
+*/
+static inline WORD PadicStateToControl(const PADIC_VALUE *in)
+{
+	return((WORD)PadicReduction(in));
+}
+/*
+ 		#] PadicStateToControl :
   	#] Value interface :
   	#[ Value arithmetic :
+ 		#[ FLINT mapping :
+
+	Mapping to FLINT 3.6.0 padic_radix (FR-API-3). The Value interface fold
+	and this fold are the part that a future arbitrary-prime FLINT module
+	replaces; all other code reaches a PADIC_VALUE only through the interface.
+	Rules for every value function, unless the entry below says otherwise:
+	- it returns void and stops the run through PadicError with FORM's
+	  diagnostics, where FLINT returns GR_SUCCESS, GR_DOMAIN or GR_UNABLE;
+	- PHEAD comes first where the operation uses the active context or the
+	  worker's scratch (it stands in for FLINT's ctx argument), then the
+	  result, then the operands;
+	- a public padic_radix_<op> pairs with Padic<Op>. A FORM function whose
+	  meaning differs from FLINT's function of that name has a FORM name.
+	Values differ throughout: FORM marks an exact value by its exact flag
+	where FLINT sets N = PADIC_RADIX_EXACT; a zero ball has v = N in FORM
+	and v = 0 in FLINT; FORM's zero-ball bounds are its own, FLINT's follow
+	rules Z1-Z3 (PADIC-D074); exact units are signed in both (FLINT with
+	PADIC_RADIX_SIGNED); FORM checks exponents against the full slong range,
+	FLINT stores finite N up to PADIC_RADIX_ERR_MAX; FORM keeps the reduction
+	state of a value, where every FLINT value is canonical; truth_t results
+	of FLINT predicates are plain booleans in FORM.
+
+	FORM                    padic_radix               Difference
+	PADIC_VALUE             padic_radix_struct        unit is an fmpq (an
+	                                                  integer from S05), not
+	                                                  a radix_integer; exact
+	                                                  flag; reduction state
+	PADIC_SETTINGS          padic_radix_ctx_struct    multiword prime; caps
+	                                                  with has_ flags, not
+	                                                  infinity; discard mode;
+	                                                  global, not a gr_ctx_t
+	PADIC_AUX (PHEAD)       none                      per-worker scratch and
+	                                                  caches; FLINT allocates
+	                                                  temporaries per call
+	PadicUnit, PadicVal,    PADIC_RADIX_UNIT, _VAL,   raw field macros, used
+	PadicPrec, PadicExact,  _N; N == EXACT;           only in these two folds
+	PadicReduction          none
+	PadicIsExact            padic_radix_is_exact      boolean, not truth_t
+	PadicIsReduced,         none                      FORM imports unreduced
+	PadicIsNormalized                                 stored values
+	PadicUnitIsZero,        padic_radix_is_zero       boolean; FORM tells the
+	PadicIsExactZero,                                 exact zero from a zero
+	PadicIsZeroBall                                   ball
+	PadicUnitIsInteger      none                      rational units, until
+	                                                  S05 (temporary)
+	PadicCopy               padic_radix_set           FORM never changes the
+	                                                  precision; FLINT's set
+	                                                  rounds to the context
+	                                                  precision (FORM name)
+	PadicGetVal             PADIC_RADIX_VAL           read only
+	PadicGetPrec            PADIC_RADIX_N,            read only; unused (0
+	                        padic_radix_get_error     when unpacked) for exact
+	                                                  values, FLINT returns
+	                                                  PADIC_RADIX_EXACT
+	PadicGetUnit            none                      FORM-only: borrowed
+	                                                  integer unit;
+	                                                  padic_radix_get_fmpz
+	                                                  returns the whole value
+	PadicInit, PadicClear   padic_radix_init, _clear  no PHEAD: no context or
+	                                                  scratch is used; init
+	                                                  gives exact zero with
+	                                                  unknown state
+	PadicZero, PadicOne     padic_radix_zero, _one    no PHEAD; exact values
+	                                                  as in FLINT, marked
+	                                                  reduced
+	(not added)             padic_radix_exact_set_si  no call site in S03
+	(not added)             zero-ball constructor     no call site outside
+	                                                  the core
+	PadicSetStoredFields    none                      FORM-only: fields of a
+	                                                  padic_ function
+	PadicSetReducedUnit     none                      FORM-only: a value from
+	                                                  a proven reduced unit
+	PadicSetUnitSi,         none                      FORM-only: integer unit
+	PadicSetUnitWords                                 set from FORM's packed
+	                                                  integers
+	PadicGetUnitWords       none                      FORM-only: integer unit
+	                                                  get as FORM words
+	PadicStateFromControl,  none                      FORM-only: reduction
+	PadicStateToControl                               state and the packed
+	                                                  control limb
+	PadicError              GR_DOMAIN, GR_UNABLE      terminates the run
+	PadicReduce(...,1)      _padic_radix_finalize     internal FLINT function
+	                                                  imposes no name
+	PadicReduce(...,0)      none                      stored precision and
+	                                                  exactness are kept
+	PadicAdd                padic_radix_add           as in the rules above
+	(not used)              padic_radix_sub, _neg     PadicNeg comes in S06
+	PadicMul                padic_radix_mul           as in the rules above
+	PadicDiv                padic_radix_div           as in the rules above
+	PadicInv                padic_radix_inv           as in the rules above;
+	                                                  InvPadic, the packed
+	                                                  entry point, calls it
+	PadicSetRational        padic_radix_set_fmpz,     FORM-only: exact,
+	                        exact_set_fmpz            uncapped value of an
+	                                                  fmpq; FLINT has no
+	                                                  set_fmpq. Temporary
+	                                                  until integer units (S05)
+	PadicScaleUncapped      none                      FORM-only: exact product
+	                                                  with a rational value
+	                                                  without caps. Temporary
+	                                                  until S05
+	PadicMulSmallRat        padic_radix_mul_si, _ui,  FORM-only extension
+	                        _fmpz (FLINT main only)   (rational extensions
+	                                                  fold): FLINT has
+	                                                  integer scalars only
+	PrintPadic              padic_radix_write         FORM owns its series
+	                                                  format; it still uses
+	                                                  padic.h's padic_get_str
+	                                                  until S04
+
+ 		#] FLINT mapping :
  		#[ PadicError :
 
 	Reports a fatal p-adic arithmetic error and terminates the run.
@@ -1115,6 +1415,82 @@ static void PadicDiv(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x,
 }
 /*
  		#] PadicDiv :
+ 		#[ PadicInv :
+
+	Inverts the normalized value x into scratch value out, which may be x.
+	This is PadicDiv of the exact one by x: a finite x of valuation v and
+	bound N justifies the inverse bound N-2*v before the active caps, and an
+	exact x gives an exact inverse when it fits the caps. The one is a local
+	value, so no worker scratch value is disturbed.
+
+	A zero x (exact zero or zero ball), exponent or storage failures
+	terminate through PadicError, as in PadicDiv.
+*/
+static void PadicInv(PHEAD PADIC_VALUE *out, const PADIC_VALUE *x)
+{
+	PADIC_VALUE one;
+	PadicInit(&one);
+	PadicOne(&one);
+	PadicDiv(BHEAD out,&one,x);
+	PadicClear(&one);
+}
+/*
+ 		#] PadicInv :
+ 		#[ PadicSetRational :
+
+	Copies a canonical rational in into exact scratch value out and factors
+	its powers of p into v. The remaining unit can still be rational here;
+	stored padic_ functions still require integer units.
+	The caller applies fit/cap rules after the full mixed operation is reduced.
+	Temporary FORM-only operation until integer units (S05); FLINT has no
+	set_fmpq.
+
+	An unrepresentable valuation emits the range diagnostic and terminates.
+*/
+static void PadicSetRational(PADIC_VALUE *out, const fmpq_t in)
+{
+	fmpq_set(PadicUnit(out),in);
+	PadicVal(out) = PadicPrec(out) = 0;
+	PadicExact(out) = 1;
+	PadicReduction(out) = PADIC_UNKNOWN;
+	PadicCanonicalise(out);
+}
+/*
+ 		#] PadicSetRational :
+ 		#[ PadicScaleUncapped :
+
+	Multiplies x by the exact value q (from PadicSetRational) into out, which
+	may be x, without applying caps or reducing. Valuations add, and a finite
+	bound of x shifts by the valuation of q, because exact scaling by p^w
+	shifts the error by the same w. A zero q gives the exact zero, which
+	removes any uncertainty of x. The product unit can be rational; the
+	caller reduces the result through a later operation (DivPadicWithRat).
+	Temporary FORM-only operation until integer units (S05).
+
+	An unrepresentable valuation or bound emits the range diagnostic and
+	terminates, the valuation being checked first.
+*/
+static void PadicScaleUncapped(PADIC_VALUE *out, const PADIC_VALUE *x,
+	const PADIC_VALUE *q)
+{
+	slong val, prec = PadicPrec(x);
+	if ( PadicUnitIsZero(q) ) {
+		PadicZero(out);
+		return;
+	}
+	PadicAddExponent(&val,PadicVal(x),PadicVal(q));
+	if ( !PadicIsExact(x) ) {
+		PadicAddExponent(&prec,PadicPrec(x),PadicVal(q));
+	}
+	fmpq_mul(PadicUnit(out),PadicUnit(x),PadicUnit(q));
+	PadicVal(out) = val;
+	PadicPrec(out) = prec;
+	PadicExact(out) = PadicIsExact(x);
+	/* A zero's valuation convention may need restoring after the shift. */
+	PadicReduction(out) = PadicUnitIsZero(out) ? PADIC_UNKNOWN : PADIC_NORMALIZED;
+}
+/*
+ 		#] PadicScaleUncapped :
   	#] Value arithmetic :
   	#[ FORM rational extensions :
  		#[ FormRatToFmpq :
@@ -1158,25 +1534,6 @@ static void FormRatToFmpq(fmpq_t result, UWORD *formrat, WORD ratsize)
 }
 /*
  		#] FormRatToFmpq :
- 		#[ PadicSetRational :
-
-	Copies a canonical rational in into exact scratch value out and factors
-	its powers of p into v. The remaining unit can still be rational here;
-	stored padic_ functions still require integer units.
-	The caller applies fit/cap rules after the full mixed operation is reduced.
-
-	An unrepresentable valuation emits the range diagnostic and terminates.
-*/
-static void PadicSetRational(PADIC_VALUE *out, const fmpq_t in)
-{
-	fmpq_set(PadicUnit(out),in);
-	PadicVal(out) = PadicPrec(out) = 0; 
-	PadicExact(out) = 1;
-	PadicReduction(out) = PADIC_UNKNOWN;
-	PadicCanonicalise(out);
-}
-/*
- 		#] PadicSetRational :
  		#[ PadicMulSmallRat :
 
 	Multiplies the reduced finite p-adic value in by the FORM rational
@@ -1210,11 +1567,14 @@ static int PadicMulSmallRat(PHEAD PADIC_VALUE *out,
 	const PADIC_VALUE *in, const UWORD *formrat, WORD nrat)
 {
 	const slong hi = INT64_MAX;
-	const fmpz *u = fmpq_numref(PadicUnit(in)), *M;
-	fmpz *x = fmpq_numref(PadicUnit(out));
+	const slong v = PadicGetVal(in), N = PadicGetPrec(in);
+	const fmpz *u = PadicGetUnit(in), *M;
+	/* The product is formed in the worker's scratch integer and then moved
+	   into out by PadicSetReducedUnit. */
+	fmpz *x = pauxprime;
 	ulong a, d, p, r, c;
 	slong width;
-	if ( PadicIsExact(in) || !PadicIsReduced(in) || PadicVal(in) >= PadicPrec(in)
+	if ( PadicIsExact(in) || !PadicIsReduced(in) || v >= N
 	 || !PadicSettings->wordprime || ( nrat != 3 && nrat != -3 ) ) {
 		return(0);
 	}
@@ -1226,16 +1586,16 @@ static int PadicMulSmallRat(PHEAD PADIC_VALUE *out,
 	}
 	/* Where PadicSubExponent(N,v) would stop the run, decline: the general
 	   path caps N first and reports its own failure. */
-	if ( PadicVal(in) < 0 && PadicPrec(in) > hi+PadicVal(in) ) {
+	if ( v < 0 && N > hi+v ) {
 		return(0);
 	}
-	width = PadicPrec(in)-PadicVal(in);
+	width = N-v;
 	/* Decline whenever PadicApplyCaps would change N or raise its v+R
 	   range error, so the result needs no capping. */
-	if ( PadicSettings->has_absolute && PadicPrec(in) > PadicSettings->absolute ) {
+	if ( PadicSettings->has_absolute && N > PadicSettings->absolute ) {
 		return(0);
 	}
-	if ( PadicSettings->has_relative && ( PadicVal(in) > hi-PadicSettings->relative
+	if ( PadicSettings->has_relative && ( v > hi-PadicSettings->relative
 	 || width > PadicSettings->relative ) ) {
 		return(0);
 	}
@@ -1269,11 +1629,7 @@ static int PadicMulSmallRat(PHEAD PADIC_VALUE *out,
 	if ( nrat < 0 ) {
 		fmpz_sub(x,M,x);
 	}
-	fmpz_one(fmpq_denref(PadicUnit(out)));
-	PadicVal(out) = PadicVal(in);
-	PadicPrec(out) = PadicPrec(in);
-	PadicExact(out) = 0;
-	PadicReduction(out) = PADIC_REDUCED;
+	PadicSetReducedUnit(out,x,v,N);
 	return(1);
 }
 /*
@@ -1297,13 +1653,9 @@ static void InitPadicAux(PADIC_AUX *aux)
 	aux->mulexponent = aux->scaleexponent = -1;
 	aux->nmullimbs = aux->mulcapacity = 0;
 	aux->mulnorm = aux->mulinv = aux->scaled = aux->scaleinv = 0;
-	fmpq_init(PadicUnit(&aux->p1));
-	fmpq_init(PadicUnit(&aux->p2));
-	fmpq_init(PadicUnit(&aux->p3));
-	PadicVal(&aux->p1) = PadicVal(&aux->p2) = PadicVal(&aux->p3) = 0;
-	PadicPrec(&aux->p1) = PadicPrec(&aux->p2) = PadicPrec(&aux->p3) = 0;
-	PadicExact(&aux->p1) = PadicExact(&aux->p2) = PadicExact(&aux->p3) = 1;
-	PadicReduction(&aux->p1) = PadicReduction(&aux->p2) = PadicReduction(&aux->p3) = PADIC_UNKNOWN;
+	PadicInit(&aux->p1);
+	PadicInit(&aux->p2);
+	PadicInit(&aux->p3);
 	padic_init(aux->display);
 	fmpq_init(aux->q1);
 	fmpz_init(aux->prime);
@@ -1321,7 +1673,7 @@ static void ClearSinglePadicAux(PADIC_AUX *aux)
 {
 	LONG i;
 	for ( i = 0; i < aux->nproducts; i++ ) {
-		fmpq_clear(aux->products[i].unit);
+		PadicClear(&aux->products[i]);
 	}
 	if ( aux->products ) {
 		M_free(aux->products,"PADIC_AUX products");
@@ -1329,9 +1681,9 @@ static void ClearSinglePadicAux(PADIC_AUX *aux)
 	if ( aux->mullimbs ) {
 		M_free(aux->mullimbs,"PADIC_AUX mullimbs");
 	}
-	fmpq_clear(aux->p1.unit);
-	fmpq_clear(aux->p2.unit);
-	fmpq_clear(aux->p3.unit);
+	PadicClear(&aux->p1);
+	PadicClear(&aux->p2);
+	PadicClear(&aux->p3);
 	padic_clear(aux->display);
 	fmpq_clear(aux->q1);
 	fmpz_clear(aux->prime);
@@ -1543,8 +1895,9 @@ void ClearPadicSystem(void)
 	Like p1-p3, a slot persists between terms; every product starts by
 	unpacking its first factor. The worker's array grows when a deeper level
 	is first used. Existing slots move with the array: an fmpz
-	is one word that refers to any GMP storage it owns, so moving it is safe.
-	New slots are initialized like the other scratch values.
+	is one word that refers to any GMP storage it owns, so moving it is safe
+	(PadicInit allows a bytewise move of an initialized value).
+	New slots are initialized like the other scratch values, by PadicInit.
 */
 static PADIC_VALUE *PadicProduct(PHEAD0)
 {
@@ -1557,10 +1910,7 @@ static PADIC_VALUE *PadicProduct(PHEAD0)
 			M_free(aux->products,"PADIC_AUX products");
 		}
 		for ( i = aux->nproducts; i < n; i++ ) {
-			fmpq_init(PadicUnit(&products[i]));
-			PadicVal(&products[i]) = PadicPrec(&products[i]) = 0;
-			PadicExact(&products[i]) = 1;
-			PadicReduction(&products[i]) = PADIC_UNKNOWN;
+			PadicInit(&products[i]);
 		}
 		aux->products = products;
 		aux->nproducts = n;
@@ -2012,13 +2362,15 @@ static void UnpackPadic(PADIC_VALUE *out, WORD *fun)
 	prime check the caller has already done, or that PackPadic wrote with the
 	active prime. The finite layout with short p, v and N (see
 	TestNativePadicShape) is read directly; other layouts are walked argument
-	by argument.
+	by argument. Fields, unit and the reduction state of a packed unit are
+	set through the value interface.
 */
 static void UnpackCheckedPadic(PADIC_VALUE *out, WORD *fun)
 {
 	WORD *f, *arg;
 	ULONG x;
-	int nargs = 0;
+	slong v, N;
+	int nargs = 0, exact;
 
 	/* A valid padic_ whose first three arguments are short and that has words
 	   after them has four arguments: the finite layout, with u after N. */
@@ -2026,10 +2378,7 @@ static void UnpackCheckedPadic(PADIC_VALUE *out, WORD *fun)
 	if ( fun[1] > FUNHEAD+6 && f[0] == -SNUMBER && f[2] == -SNUMBER
 	 && f[4] == -SNUMBER ) {
 		f += 6;
-		PadicExact(out) = 0;
-		PadicReduction(out) = PADIC_UNKNOWN;
-		PadicVal(out) = (slong)f[-3];
-		PadicPrec(out) = (slong)f[-1];
+		PadicSetStoredFields(out,(slong)f[-3],(slong)f[-1],0);
 		goto DecodeUnit;
 	}
 	/* f now advances through v, optional N, u. */
@@ -2041,40 +2390,41 @@ static void UnpackCheckedPadic(PADIC_VALUE *out, WORD *fun)
 		nargs++;
 		NEXTARG(arg);
 	}
-	PadicExact(out) = nargs == 3;
-	PadicReduction(out) = PADIC_UNKNOWN; /* Ordinary numbers/text cannot assert facts. */
-	
+	exact = nargs == 3;
+
 	/* Decode v */
 	if ( *f == -SNUMBER ) {
-		PadicVal(out) = (slong)f[1];
+		v = (slong)f[1];
 		f += 2;
 	}
 	else {
 		x = ((ULONG)(UWORD)f[ARGHEAD+2] << BITSINWORD) + (UWORD)f[ARGHEAD+1];
-		PadicVal(out) = (slong)((f[ARGHEAD+5] < 0) ? ULongToLong(-x) : ULongToLong(x));
+		v = (slong)((f[ARGHEAD+5] < 0) ? ULongToLong(-x) : ULongToLong(x));
 		f += *f;
 	}
 
 	/* Only the finite form stores N; exact values leave it at an unused zero. */
-	PadicPrec(out) = 0;
-	if ( !PadicIsExact(out) ) {
+	N = 0;
+	if ( !exact ) {
 
 		if ( *f == -SNUMBER ) {
-			PadicPrec(out) = (slong)f[1];
+			N = (slong)f[1];
 			f += 2;
 		}
 		else {
 			x = ((ULONG)(UWORD)f[ARGHEAD+2] << BITSINWORD) + (UWORD)f[ARGHEAD+1];
-			PadicPrec(out) = (slong)((f[ARGHEAD+5] < 0) ? ULongToLong(-x) : ULongToLong(x));
+			N = (slong)((f[ARGHEAD+5] < 0) ? ULongToLong(-x) : ULongToLong(x));
 			f += *f;
 		}
 
 	}
+	/* Ordinary numbers/text cannot assert facts: the state is unknown. */
+	PadicSetStoredFields(out,v,N,exact);
 
-	/* Decode the integer unit into the numerator of the rational scratch value. */
+	/* Decode the integer unit; only a packed unit carries reduction facts. */
 DecodeUnit:
 	if ( *f == -SNUMBER ) {
-		fmpz_set_si(fmpq_numref(PadicUnit(out)),(slong)(f[1]));
+		PadicSetUnitSi(out,(slong)(f[1]));
 	}
 	/* An ordinary integer's term consists only of its coefficient. */
 	else if ( f[ARGHEAD] == ABS(f[*f-1])+1 ) {
@@ -2082,22 +2432,20 @@ DecodeUnit:
 		while ( nnum && f[ARGHEAD+nnum] == 0 ) {
 			nnum--;
 		}
-		SetPadicInteger(fmpq_numref(PadicUnit(out)),(UWORD *)(f+ARGHEAD+1),
-			(size < 0) ? -nnum : nnum);
+		PadicSetUnitWords(out,(UWORD *)(f+ARGHEAD+1),(size < 0) ? -nnum : nnum);
 	}
 	else {
 		WORD control = f[ARGHEAD+1+LIMBHEAD];
 		WORD count = f[ARGHEAD+2]-PADICLIMBHEAD;
 		if ( count == 1 && f[ARGHEAD+1+PADICLIMBHEAD] == 0 ) {
-			fmpz_zero(fmpq_numref(PadicUnit(out)));
+			PadicSetUnitSi(out,0);
 		}
 		else {
-			SetPadicInteger(fmpq_numref(PadicUnit(out)),(UWORD *)(f+ARGHEAD+1+PADICLIMBHEAD),
+			PadicSetUnitWords(out,(UWORD *)(f+ARGHEAD+1+PADICLIMBHEAD),
 				control & PADIC_NEGATIVE ? -count : count);
 		}
-		PadicReduction(out) = control & PADIC_STATE_MASK;
+		PadicStateFromControl(out,control);
 	}
-	fmpz_one(fmpq_denref(PadicUnit(out)));
 }
 /*
  		#] UnpackCheckedPadic :
@@ -2125,10 +2473,10 @@ static int PadicPackedSize(const PADIC_VALUE *in)
 		words += ARGHEAD+2*PadicSettings->nprimewords+2;
 	}
 	for ( i = 0; i < (PadicIsExact(in) ? 1 : 2); i++ ) {
-		slong value = i == 0 ? PadicVal(in) : PadicPrec(in);
+		slong value = i == 0 ? PadicGetVal(in) : PadicGetPrec(in);
 		words += value >= WORD_MIN_VALUE && value <= WORD_MAX_VALUE ? 2 : ARGHEAD+6;
 	}
-	limbs = (fmpz_bits(fmpq_numref(PadicUnit(in)))+BITSINWORD-1)/BITSINWORD;
+	limbs = (fmpz_bits(PadicGetUnit(in))+BITSINWORD-1)/BITSINWORD;
 	words += ARGHEAD+1+PADICLIMBHEAD+(limbs ? limbs : 1)+3;
 	if ( words > WORD_MAX_VALUE || words+4 > (ulong)(AM.MaxTer/(LONG)sizeof(WORD)) ) {
 		return(PADIC_SIZE);
@@ -2158,8 +2506,8 @@ static void PackPadic(WORD *fun, PADIC_VALUE *in)
 	if ( PadicPackedSize(in) < 0 ) {
 		PadicError(PADIC_SIZE);
 	}
-	v = (LONG)PadicVal(in);
-	N = (LONG)PadicPrec(in);
+	v = (LONG)PadicGetVal(in);
+	N = (LONG)PadicGetPrec(in);
 
 	t = fun;
 	*t++ = PADICFUN;
@@ -2215,7 +2563,7 @@ static void PackPadic(WORD *fun, PADIC_VALUE *in)
 		/* Pack the unit */
 		arg = t + ARGHEAD + 1 + PADICLIMBHEAD;
 		/* The shared integer extractor requires a nonzero magnitude. */
-		nnum = PadicUnitIsZero(in) ? 0 : GetPadicInteger(fmpq_numref(PadicUnit(in)),arg);
+		nnum = PadicUnitIsZero(in) ? 0 : PadicGetUnitWords(in,arg);
 		nabs = ABS(nnum);
 		if ( nabs == 0 ) {
 			nabs = 1;
@@ -2228,7 +2576,7 @@ static void PackPadic(WORD *fun, PADIC_VALUE *in)
 		t[ARGHEAD] = t[0] - ARGHEAD;
 		t[ARGHEAD+1] = LIMBS;
 		t[ARGHEAD+2] = PADICLIMBHEAD + nabs;
-		t[ARGHEAD+1+LIMBHEAD] = PadicReduction(in) | (nnum < 0 ? PADIC_NEGATIVE : 0);
+		t[ARGHEAD+1+LIMBHEAD] = PadicStateToControl(in) | (nnum < 0 ? PADIC_NEGATIVE : 0);
 		t += *t;
 		t[-3] = 1;
 		t[-2] = 1;
@@ -2647,23 +2995,9 @@ int DivPadicWithRat(PHEAD WORD *outfun, WORD *numerator, WORD *denominator,
 		PadicReduce(BHEAD paux1,0);
 		// Separate q into its power of p and rational unit, without capping it.
 		PadicSetRational(paux3,pauxq1);
-		if ( PadicUnitIsZero(paux3) ) {
-			// Exact zero removes any uncertainty in the numerator.
-			fmpq_zero(PadicUnit(paux1));
-			PadicExact(paux1) = 1;
-			PadicVal(paux1) = PadicPrec(paux1) = 0;
-			PadicReduction(paux1) = PADIC_REDUCED;
-		}
-		else {
-			PadicAddExponent(&PadicVal(paux1),PadicVal(paux1),PadicVal(paux3));
-			// Exact scaling by p^w shifts a finite error bound by the same w.
-			if ( !PadicIsExact(paux1) ) {
-				PadicAddExponent(&PadicPrec(paux1),PadicPrec(paux1),PadicVal(paux3));
-			}
-			fmpq_mul(PadicUnit(paux1),PadicUnit(paux1),PadicUnit(paux3));
-			/* A zero's valuation convention may need restoring after the shift. */
-			PadicReduction(paux1) = PadicUnitIsZero(paux1) ? PADIC_UNKNOWN : PADIC_NORMALIZED;
-		}
+		/* Multiply without caps; an exact zero q makes an exact zero
+		   numerator, which removes any uncertainty in it. */
+		PadicScaleUncapped(paux1,paux1,paux3);
 	}
 	// Without a padic_ function numerator, q itself is the exact numerator.
 	else {
@@ -2681,7 +3015,7 @@ int DivPadicWithRat(PHEAD WORD *outfun, WORD *numerator, WORD *denominator,
  		#[ InvPadic :
 
 	Computes 1/fun and writes the result into outfun.
-	This is division with an exact numerator 1. A finite input of valuation v
+	PadicInv divides the exact one by the value. A finite input of valuation v
 	and precision N justifies the inverse bound N-2*v before active caps.
 	The context must be active and input padic_ functions must be valid.
 	New results use the active caps and mode.
@@ -2695,12 +3029,8 @@ int InvPadic(PHEAD WORD *outfun, WORD *fun)
 {
 	UnpackPadic(paux2,fun);
 	PadicReduce(BHEAD paux2,0);
-	// Use an exact numerator 1, without introducing an intermediate bound.
-	fmpq_one(PadicUnit(paux1));
-	PadicVal(paux1) = PadicPrec(paux1) = 0;
-	PadicExact(paux1) = 1;
-	PadicReduction(paux1) = PADIC_REDUCED;
-	PadicDiv(BHEAD paux3,paux1,paux2);
+	// Divide the exact one by the value, without an intermediate bound.
+	PadicInv(BHEAD paux3,paux2);
 	return(PadicResult(outfun,paux3));
 }
 /*
@@ -2745,8 +3075,8 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 	}
 	UnpackPadic(paux1,fun);
 	PadicReduce(BHEAD paux1,0);
-	v = PadicVal(paux1);
-	N = PadicPrec(paux1);
+	v = PadicGetVal(paux1);
+	N = PadicGetPrec(paux1);
 	// Exact values bypass the lossy modular candidate reconstruction.
 	if ( PadicIsExact(paux1) ) {
 		WORD nnum, nden, length;
@@ -2754,7 +3084,9 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 		if ( !PadicPowerFits(exponent,AM.MaxTal) ) {
 			return(-1);
 		}
-		fmpq_set(pauxq1,PadicUnit(paux1));
+		/* A reduced stored value has an integer unit. */
+		fmpz_set(fmpq_numref(pauxq1),PadicGetUnit(paux1));
+		fmpz_one(fmpq_denref(pauxq1));
 		fmpz_pow_ui(pauxprime,PadicPrime,exponent);
 		if ( v < 0 ) {
 			fmpz_mul(fmpq_denref(pauxq1),fmpq_denref(pauxq1),pauxprime);
@@ -2801,11 +3133,11 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 	formpower = NumberMalloc("ReconstructPadic");
 
 	/* Reconstruct the reduced scratch residue, never stale input or control. */
-	if ( (fmpz_bits(fmpq_numref(PadicUnit(paux1)))+BITSINWORD-1)/BITSINWORD
+	if ( (fmpz_bits(PadicGetUnit(paux1))+BITSINWORD-1)/BITSINWORD
 	 > (ulong)AM.MaxTal ) {
 		goto ClearAndReturn;
 	}
-	nu = GetPadicInteger(fmpq_numref(PadicUnit(paux1)),(WORD *)u);
+	nu = PadicGetUnitWords(paux1,(WORD *)u);
 
 	/* mod = modulus = p^(N-v). */
 	fmpz_pow_ui(modulus,PadicPrime,(ulong)modexp);
@@ -2878,7 +3210,7 @@ static int ReconstructPadic(PHEAD UWORD *out, WORD *nratout, WORD *fun)
 	if ( fmpz_divisible(fmpq_denref(pauxq1),PadicPrime) ) {
 		goto ClearAndReturn;
 	}
-	fmpz_mul(ppower,fmpq_denref(pauxq1),fmpq_numref(PadicUnit(paux1)));
+	fmpz_mul(ppower,fmpq_denref(pauxq1),PadicGetUnit(paux1));
 	fmpz_sub(ppower,ppower,fmpq_numref(pauxq1));
 	if ( !fmpz_divisible(ppower,modulus) ) {
 		goto ClearAndReturn;
@@ -3006,43 +3338,43 @@ int PrintPadic(WORD *fun)
 	UnpackPadic(paux1,fun);
 	PadicReduce(BHEAD paux1,0);
 	if ( !PadicIsExact(paux1) ) {
-		PadicSubExponent(&width,PadicPrec(paux1),PadicVal(paux1));
+		PadicSubExponent(&width,PadicGetPrec(paux1),PadicGetVal(paux1));
 	}
 	prime = fmpz_get_str(NULL,10,PadicPrime);
 	if ( PadicIsExact(paux1) ) {
-		unit = fmpz_get_str(NULL,10,fmpq_numref(PadicUnit(paux1)));
+		unit = fmpz_get_str(NULL,10,PadicGetUnit(paux1));
 		size = strlen(prime)+strlen(unit)+80;
 		EnsurePadicPrintBuffer(size);
-		if ( PadicVal(paux1) == 0 ) {
+		if ( PadicGetVal(paux1) == 0 ) {
 			snprintf((char *)AO.padicspace,size,"(%s)",unit);
 		}
 		else {
-			snprintf((char *)AO.padicspace,size,"(%s*%s^(%lld))",unit,prime,(long long)PadicVal(paux1));
+			snprintf((char *)AO.padicspace,size,"(%s*%s^(%lld))",unit,prime,(long long)PadicGetVal(paux1));
 		}
 		flint_free(unit);
 	}
 	else {
 		// Trailing unknown digits do not require space for the entire cap.
 		count = PadicUnitIsZero(paux1) ? 1
-			: (LONG)fmpz_flog(fmpq_numref(PadicUnit(paux1)),PadicPrime)+1;
+			: (LONG)fmpz_flog(PadicGetUnit(paux1),PadicPrime)+1;
 		status = AllocatePadicPrintBuffer(count,PadicPrime,LONG_MAX_VALUE);
 		if ( status ) {
 			flint_free(prime);
 			PadicError(status);
 		}
-		padic_prec(PadicAux->display) = PadicPrec(paux1);
-		padic_val(PadicAux->display) = PadicUnitIsZero(paux1) ? 0 : PadicVal(paux1);
-		fmpz_set(padic_unit(PadicAux->display),fmpq_numref(PadicUnit(paux1)));
+		padic_prec(PadicAux->display) = PadicGetPrec(paux1);
+		padic_val(PadicAux->display) = PadicUnitIsZero(paux1) ? 0 : PadicGetVal(paux1);
+		fmpz_set(padic_unit(PadicAux->display),PadicGetUnit(paux1));
 		series = padic_get_str(NULL,PadicAux->display,PadicContext);
 		if ( !series ) {
 			flint_free(prime);
 			return(0);
 		}
 		if ( PadicUnitIsZero(paux1) ) {
-			snprintf((char *)AO.padicspace,(size_t)AO.padicsize,"(O(%s^%lld))",prime,(long long)PadicPrec(paux1));
+			snprintf((char *)AO.padicspace,(size_t)AO.padicsize,"(O(%s^%lld))",prime,(long long)PadicGetPrec(paux1));
 		}
 		else {
-			snprintf((char *)AO.padicspace,(size_t)AO.padicsize,"(%s+O(%s^%lld))",series,prime,(long long)PadicPrec(paux1));
+			snprintf((char *)AO.padicspace,(size_t)AO.padicsize,"(%s+O(%s^%lld))",series,prime,(long long)PadicGetPrec(paux1));
 		}
 		flint_free(series);
 	}
