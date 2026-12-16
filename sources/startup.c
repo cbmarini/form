@@ -1350,10 +1350,8 @@ void StartVariables(void)
 	AC.DefaultPrecision = AM.gDefaultPrecision = AM.ggDefaultPrecision = DEFAULTPRECISION;
 #endif
 #ifdef WITHFLINT
-	AC.activePadicPrecision = 0;
 	AC.activePadic = 0;
 	AC.activePadicContext = 0;
-	AO.padicncoeffs = 0;
 #endif
 	AC.CommuteInSet = 0;
 

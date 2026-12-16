@@ -1785,9 +1785,8 @@ struct C_const {
     LONG    tMaxWeight;            /* (C) Maximum weight for MZV or Euler */
 #endif
 #ifdef WITHFLINT
-    LONG    activePadicPrecision;  /* (C) Precision for padic_ system */
     int     activePadic;           /* (C) p-adic system currently active */
-    void    *activePadicContext;   /* (C) Active FLINT p-adic context */
+    void    *activePadicContext;   /* (C) Active p-adic settings */
 #endif
     int     cbufnum;               /**< Current compiler buffer */
     int     AutoDeclareFlag;       /** (C) Mode of looking for names. Set to NOAUTO (=0) or
@@ -2395,7 +2394,6 @@ struct O_const {
 #ifdef WITHFLINT
     UBYTE   *padicspace;
     LONG    padicsize;
-    LONG    padicncoeffs;
 #endif
 /*----Leave NumInBrack as first non-pointer. This is used by the checkpoints--*/
     LONG    NumInBrack;            /* (O) For typing [] option in print */
